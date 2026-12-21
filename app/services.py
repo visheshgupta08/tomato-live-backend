@@ -48,22 +48,34 @@ def is_valid_transition(current_status: str, new_status: str) -> bool:
 def find_nearest_available_rider(
     conn, pickup_lat: float, pickup_lng: float, exclude_rider_ids: set
 ) -> Optional[dict]:
-    """Find nearest online rider with spare capacity."""
+    """Find nearest online rider with spare capacity (active + pending < capacity)."""
     now = time.time()
     cutoff = now - RIDER_OFFLINE_SECONDS
 
     rows = conn.execute(
         """
-        SELECT id, capacity, active_orders, lat, lng, last_seen
-        FROM users
-        WHERE role = 'rider'
-          AND last_seen IS NOT NULL
-          AND last_seen >= ?
-          AND active_orders < capacity
-          AND lat IS NOT NULL
-          AND lng IS NOT NULL
+        SELECT
+            u.id,
+            u.capacity,
+            u.active_orders,
+            u.lat,
+            u.lng,
+            u.last_seen,
+            (
+                SELECT COUNT(*)
+                FROM offers o
+                WHERE o.rider_id = u.id
+                  AND o.status = 'PENDING'
+                  AND o.expires_at > ?
+            ) AS pending_offers
+        FROM users u
+        WHERE u.role = 'rider'
+          AND u.last_seen IS NOT NULL
+          AND u.last_seen >= ?
+          AND u.lat IS NOT NULL
+          AND u.lng IS NOT NULL
         """,
-        (cutoff,),
+        (now, cutoff),
     ).fetchall()
 
     best_rider = None
@@ -71,6 +83,8 @@ def find_nearest_available_rider(
 
     for r in rows:
         if r["id"] in exclude_rider_ids:
+            continue
+        if (r["active_orders"] + r["pending_offers"]) >= r["capacity"]:
             continue
         dist = haversine_km(pickup_lat, pickup_lng, r["lat"], r["lng"])
         if dist <= DISPATCH_RADIUS_KM and dist < best_dist:
@@ -143,10 +157,11 @@ def create_offer_for_order(order_id: str) -> Optional[dict]:
 
 
 def expire_stale_offers_and_redispatch() -> list[str]:
-    """Expire timed-out offers and return order IDs that need re-dispatch."""
+    """Expire timed-out offers AND find all unassigned READY orders with no live offer."""
     now = time.time()
-    orders_to_retry = []
+    orders_to_retry = set()
     with get_db() as conn:
+        # 1. Expire stale pending offers
         stale = conn.execute(
             """
             SELECT id, order_id FROM offers
@@ -158,9 +173,25 @@ def expire_stale_offers_and_redispatch() -> list[str]:
             conn.execute(
                 "UPDATE offers SET status = 'EXPIRED' WHERE id = ?", (row["id"],)
             )
-            order = conn.execute(
-                "SELECT status, rider_id FROM orders WHERE id = ?", (row["order_id"],)
-            ).fetchone()
-            if order and order["status"] == "READY" and order["rider_id"] is None:
-                orders_to_retry.append(row["order_id"])
-    return list(set(orders_to_retry))
+            orders_to_retry.add(row["order_id"])
+
+        # 2. Pick up ALL READY orders that have no rider and no active PENDING offer
+        unassigned_ready = conn.execute(
+            """
+            SELECT o.id
+            FROM orders o
+            WHERE o.status = 'READY'
+              AND o.rider_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM offers f
+                  WHERE f.order_id = o.id
+                    AND f.status = 'PENDING'
+                    AND f.expires_at > ?
+              )
+            """,
+            (now,),
+        ).fetchall()
+        for row in unassigned_ready:
+            orders_to_retry.add(row["id"])
+
+    return list(orders_to_retry)

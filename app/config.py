@@ -1,15 +1,16 @@
 import os
+import secrets
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# Security & Auth
-JWT_SECRET = os.getenv("JWT_SECRET", "tomato_live_dev_secret_change_in_prod")
+# Security & Auth (No hardcoded secret in public repo)
+JWT_SECRET = os.getenv("JWT_SECRET") or secrets.token_urlsafe(32)
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = 24
 
-# Evaluation & Webhook (Exact values required by Round 2 brief)
-ENABLE_EVAL_HOOKS = os.getenv("ENABLE_EVAL_HOOKS", "true").lower() == "true"
+# Evaluation & Webhook
+ENABLE_EVAL_HOOKS = os.getenv("ENABLE_EVAL_HOOKS", "false").lower() == "true"
 PAYMENT_WEBHOOK_SECRET = os.getenv("PAYMENT_WEBHOOK_SECRET", "whsec_aiopen_r2_test")
 WEBHOOK_TOLERANCE_SECONDS = 300  # 5 minutes replay protection
 
