@@ -1,0 +1,612 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import time
+import uuid
+from contextlib import asynccontextmanager
+from typing import Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from app.auth import create_access_token, get_current_user, require_roles
+from app.config import (
+    DEFAULT_RIDER_CAPACITY,
+    ENABLE_EVAL_HOOKS,
+    PAYMENT_WEBHOOK_SECRET,
+    RIDER_OFFLINE_SECONDS,
+    WEBHOOK_TOLERANCE_SECONDS,
+)
+from app.database import get_db, init_db
+from app.services import (
+    estimate_eta_minutes,
+    haversine_km,
+    is_valid_transition,
+)
+from app.worker import (
+    enqueue_order_for_dispatch,
+    start_background_workers,
+    stop_background_workers,
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    start_background_workers()
+    yield
+    stop_background_workers()
+
+
+app = FastAPI(
+    title="Tomato Live - Order Dispatch & Live Tracking Backend",
+    description="High-concurrency order dispatch, real-time rider tracking, signed payment webhooks, and grounded AI support.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
+# Consistent error format
+@app.exception_handler(HTTPException)
+async def custom_http_exception_handler(request: Request, exc: HTTPException):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"code": exc.status_code, "message": str(exc.detail)}},
+    )
+
+
+# ----------------- Pydantic Schemas -----------------
+class EvalNear(BaseModel):
+    lat: float = 28.6139
+    lng: float = 77.2090
+
+
+class EvalActorsRequest(BaseModel):
+    riders: int = Field(default=1, ge=0, le=500)
+    restaurants: int = Field(default=1, ge=0, le=200)
+    customers: int = Field(default=1, ge=0, le=500)
+    near: EvalNear = EvalNear()
+    rider_capacity: int = Field(default=DEFAULT_RIDER_CAPACITY, ge=1, le=10)
+
+
+class CreateOrderRequest(BaseModel):
+    restaurant_id: str
+    total: float = Field(..., gt=0)
+    pickup_lat: float = 28.6139
+    pickup_lng: float = 77.2090
+    drop_lat: float = 28.6289
+    drop_lng: float = 77.2190
+
+
+class UpdateStatusRequest(BaseModel):
+    status: str
+
+
+class RiderLocationRequest(BaseModel):
+    lat: float
+    lng: float
+
+
+class SupportAskRequest(BaseModel):
+    order_id: str
+    question: str
+
+
+# ----------------- Health Check -----------------
+@app.get("/")
+def root():
+    return {"service": "Tomato Live Backend", "status": "ok", "docs": "/docs"}
+
+
+# ----------------- Automated Eval Hook -----------------
+@app.post("/api/eval/actors")
+def create_eval_actors(payload: EvalActorsRequest):
+    if not ENABLE_EVAL_HOOKS:
+        raise HTTPException(status_code=403, detail="Eval hooks are disabled")
+
+    now = time.time()
+    riders_out, restaurants_out, customers_out = [], [], []
+
+    with get_db() as conn:
+        for i in range(payload.riders):
+            uid = f"rider_{uuid.uuid4().hex[:8]}"
+            token = create_access_token(uid, "rider")
+            lat = payload.near.lat + (i % 10) * 0.001
+            lng = payload.near.lng + (i // 10) * 0.001
+            conn.execute(
+                """
+                INSERT INTO users (id, role, capacity, active_orders, lat, lng, last_seen, created_at)
+                VALUES (?, 'rider', ?, 0, ?, ?, ?, ?)
+                """,
+                (uid, payload.rider_capacity, lat, lng, now, now),
+            )
+            riders_out.append(
+                {"id": uid, "token": token, "capacity": payload.rider_capacity}
+            )
+
+        for _ in range(payload.restaurants):
+            uid = f"rest_{uuid.uuid4().hex[:8]}"
+            token = create_access_token(uid, "restaurant")
+            conn.execute(
+                """
+                INSERT INTO users (id, role, capacity, active_orders, lat, lng, last_seen, created_at)
+                VALUES (?, 'restaurant', 0, 0, ?, ?, ?, ?)
+                """,
+                (uid, payload.near.lat, payload.near.lng, now, now),
+            )
+            restaurants_out.append({"id": uid, "token": token})
+
+        for _ in range(payload.customers):
+            uid = f"cust_{uuid.uuid4().hex[:8]}"
+            token = create_access_token(uid, "customer")
+            conn.execute(
+                """
+                INSERT INTO users (id, role, capacity, active_orders, lat, lng, last_seen, created_at)
+                VALUES (?, 'customer', 0, 0, ?, ?, ?, ?)
+                """,
+                (uid, payload.near.lat + 0.01, payload.near.lng + 0.01, now, now),
+            )
+            customers_out.append({"id": uid, "token": token})
+
+    return {
+        "riders": riders_out,
+        "restaurants": restaurants_out,
+        "customers": customers_out,
+    }
+
+
+# ----------------- Orders (M2) -----------------
+@app.post("/api/orders", status_code=201)
+def create_order(
+    payload: CreateOrderRequest,
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+    user: dict = Depends(require_roles("customer")),
+):
+    if not idempotency_key:
+        raise HTTPException(
+            status_code=400, detail="Idempotency-Key header is required"
+        )
+
+    now = time.time()
+    with get_db() as conn:
+        existing = conn.execute(
+            "SELECT * FROM orders WHERE idempotency_key = ?", (idempotency_key,)
+        ).fetchone()
+        if existing:
+            return dict(existing)
+
+        order_id = f"ord_{uuid.uuid4().hex[:12]}"
+        conn.execute(
+            """
+            INSERT INTO orders (
+                id, idempotency_key, customer_id, restaurant_id, rider_id,
+                status, total, pickup_lat, pickup_lng, drop_lat, drop_lng,
+                payment_status, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, NULL, 'PLACED', ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+            """,
+            (
+                order_id,
+                idempotency_key,
+                user["id"],
+                payload.restaurant_id,
+                payload.total,
+                payload.pickup_lat,
+                payload.pickup_lng,
+                payload.drop_lat,
+                payload.drop_lng,
+                now,
+                now,
+            ),
+        )
+        created = conn.execute(
+            "SELECT * FROM orders WHERE id = ?", (order_id,)
+        ).fetchone()
+        return dict(created)
+
+
+@app.get("/api/orders/{order_id}")
+def get_order(order_id: str, user: dict = Depends(get_current_user)):
+    with get_db() as conn:
+        order = conn.execute(
+            "SELECT * FROM orders WHERE id = ?", (order_id,)
+        ).fetchone()
+        if not order:
+            raise HTTPException(status_code=404, detail="Order not found")
+        return dict(order)
+
+
+@app.post("/api/orders/{order_id}/status")
+async def update_order_status(
+    order_id: str,
+    payload: UpdateStatusRequest,
+    user: dict = Depends(require_roles("restaurant", "rider")),
+):
+    new_status = payload.status.upper()
+    now = time.time()
+    should_dispatch = False
+
+    with get_db() as conn:
+        order = conn.execute(
+            "SELECT * FROM orders WHERE id = ?", (order_id,)
+        ).fetchone()
+        if not order:
+            raise HTTPException(status_code=404, detail="Order not found")
+
+        if not is_valid_transition(order["status"], new_status):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid transition from {order['status']} to {new_status}",
+            )
+
+        # Only accept order after payment succeeds (M6)
+        if new_status == "ACCEPTED" and order["payment_status"] != "SUCCEEDED":
+            raise HTTPException(
+                status_code=400,
+                detail="Order cannot be accepted before payment succeeds",
+            )
+
+        conn.execute(
+            "UPDATE orders SET status = ?, updated_at = ? WHERE id = ?",
+            (new_status, now, order_id),
+        )
+
+        # Release rider capacity on DELIVERED or CANCELLED
+        if new_status in {"DELIVERED", "CANCELLED"} and order["rider_id"]:
+            conn.execute(
+                """
+                UPDATE users
+                SET active_orders = MAX(0, active_orders - 1)
+                WHERE id = ?
+                """,
+                (order["rider_id"],),
+            )
+
+        if new_status == "READY" and order["rider_id"] is None:
+            should_dispatch = True
+
+        updated = conn.execute(
+            "SELECT * FROM orders WHERE id = ?", (order_id,)
+        ).fetchone()
+
+    if should_dispatch:
+        await enqueue_order_for_dispatch(order_id)
+
+    return dict(updated)
+
+
+# ----------------- Rider Location & Offers (M3 & M4) -----------------
+@app.post("/api/riders/{rider_id}/location")
+def update_rider_location(
+    rider_id: str,
+    payload: RiderLocationRequest,
+    user: dict = Depends(require_roles("rider")),
+):
+    if user["role"] != "admin" and user["id"] != rider_id:
+        raise HTTPException(status_code=403, detail="Cannot update another rider")
+
+    now = time.time()
+    with get_db() as conn:
+        rider = conn.execute(
+            "SELECT id FROM users WHERE id = ? AND role = 'rider'", (rider_id,)
+        ).fetchone()
+        if not rider:
+            raise HTTPException(status_code=404, detail="Rider not found")
+        conn.execute(
+            "UPDATE users SET lat = ?, lng = ?, last_seen = ? WHERE id = ?",
+            (payload.lat, payload.lng, now, rider_id),
+        )
+    return {"rider_id": rider_id, "lat": payload.lat, "lng": payload.lng, "last_seen": now}
+
+
+@app.get("/api/riders/{rider_id}/offers")
+def get_rider_offers(rider_id: str, user: dict = Depends(require_roles("rider"))):
+    if user["role"] != "admin" and user["id"] != rider_id:
+        raise HTTPException(status_code=403, detail="Cannot view another rider's offers")
+
+    now = time.time()
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT id AS offer_id, order_id
+            FROM offers
+            WHERE rider_id = ? AND status = 'PENDING' AND expires_at > ?
+            ORDER BY created_at ASC
+            """,
+            (rider_id, now),
+        ).fetchall()
+    return {"offers": [dict(r) for r in rows]}
+
+
+@app.post("/api/riders/{rider_id}/offers/{offer_id}/accept")
+def accept_offer(
+    rider_id: str,
+    offer_id: str,
+    user: dict = Depends(require_roles("rider")),
+):
+    if user["role"] != "admin" and user["id"] != rider_id:
+        raise HTTPException(status_code=403, detail="Cannot accept another rider's offer")
+
+    now = time.time()
+    with get_db() as conn:
+        offer = conn.execute(
+            "SELECT * FROM offers WHERE id = ? AND rider_id = ?",
+            (offer_id, rider_id),
+        ).fetchone()
+        if not offer:
+            raise HTTPException(status_code=404, detail="Offer not found")
+
+        if offer["status"] != "PENDING":
+            raise HTTPException(
+                status_code=409, detail=f"Offer is already {offer['status']}"
+            )
+        if offer["expires_at"] <= now:
+            conn.execute(
+                "UPDATE offers SET status = 'EXPIRED' WHERE id = ?", (offer_id,)
+            )
+            raise HTTPException(status_code=409, detail="Offer has expired")
+
+        order = conn.execute(
+            "SELECT * FROM orders WHERE id = ?", (offer["order_id"],)
+        ).fetchone()
+        if not order or order["status"] != "READY":
+            raise HTTPException(
+                status_code=409, detail="Order is no longer available for dispatch"
+            )
+        if order["rider_id"] is not None:
+            raise HTTPException(
+                status_code=409, detail="Order already assigned to another rider"
+            )
+
+        rider = conn.execute(
+            "SELECT capacity, active_orders, last_seen FROM users WHERE id = ?",
+            (rider_id,),
+        ).fetchone()
+        if not rider or rider["active_orders"] >= rider["capacity"]:
+            raise HTTPException(
+                status_code=409, detail="Rider has reached maximum capacity"
+            )
+
+        # Atomic assignment inside db_lock transaction
+        cur = conn.execute(
+            """
+            UPDATE orders
+            SET rider_id = ?, updated_at = ?
+            WHERE id = ? AND rider_id IS NULL
+            """,
+            (rider_id, now, offer["order_id"]),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(
+                status_code=409, detail="Order already assigned to another rider"
+            )
+
+        conn.execute(
+            "UPDATE users SET active_orders = active_orders + 1 WHERE id = ?",
+            (rider_id,),
+        )
+        conn.execute(
+            "UPDATE offers SET status = 'ACCEPTED' WHERE id = ?", (offer_id,)
+        )
+        conn.execute(
+            """
+            UPDATE offers SET status = 'REJECTED'
+            WHERE order_id = ? AND id != ? AND status = 'PENDING'
+            """,
+            (offer["order_id"], offer_id),
+        )
+
+    return {
+        "status": "assigned",
+        "order_id": offer["order_id"],
+        "rider_id": rider_id,
+        "offer_id": offer_id,
+    }
+
+
+# ----------------- Live Tracking SSE (M5) -----------------
+@app.get("/api/orders/{order_id}/track")
+async def track_order_sse(order_id: str):
+    async def event_stream():
+        for _ in range(60):  # streams updates for up to 2 mins per connection
+            with get_db() as conn:
+                order = conn.execute(
+                    "SELECT * FROM orders WHERE id = ?", (order_id,)
+                ).fetchone()
+                if not order:
+                    yield f"event: error\ndata: {json.dumps({'error': 'Order not found'})}\n\n"
+                    return
+
+                payload = {
+                    "order_id": order["id"],
+                    "status": order["status"],
+                    "rider_id": order["rider_id"],
+                    "lat": None,
+                    "lng": None,
+                    "eta_minutes": None,
+                    "timestamp": time.time(),
+                }
+
+                if order["rider_id"]:
+                    rider = conn.execute(
+                        "SELECT lat, lng, last_seen FROM users WHERE id = ?",
+                        (order["rider_id"],),
+                    ).fetchone()
+                    if rider and rider["lat"] is not None and rider["lng"] is not None:
+                        dist = haversine_km(
+                            rider["lat"],
+                            rider["lng"],
+                            order["drop_lat"],
+                            order["drop_lng"],
+                        )
+                        payload["lat"] = rider["lat"]
+                        payload["lng"] = rider["lng"]
+                        payload["eta_minutes"] = estimate_eta_minutes(dist)
+                        payload["rider_online"] = (
+                            rider["last_seen"] is not None
+                            and (time.time() - rider["last_seen"])
+                            <= RIDER_OFFLINE_SECONDS
+                        )
+
+            yield f"data: {json.dumps(payload)}\n\n"
+
+            if order["status"] in {"DELIVERED", "CANCELLED"}:
+                return
+
+            await asyncio.sleep(2.0)
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+# ----------------- Payment Webhook (M6) -----------------
+@app.post("/api/payments/webhook")
+async def payment_webhook(
+    request: Request, x_signature: Optional[str] = Header(None, alias="X-Signature")
+):
+    if not x_signature:
+        raise HTTPException(status_code=401, detail="Missing X-Signature header")
+
+    raw_body = await request.body()
+    parts = {}
+    for item in x_signature.split(","):
+        if "=" in item:
+            k, v = item.strip().split("=", 1)
+            parts[k] = v
+
+    ts_str = parts.get("t")
+    sig_v1 = parts.get("v1")
+    if not ts_str or not sig_v1:
+        raise HTTPException(status_code=401, detail="Malformed X-Signature header")
+
+    try:
+        ts = int(ts_str)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid signature timestamp")
+
+    now = time.time()
+    if abs(now - ts) > WEBHOOK_TOLERANCE_SECONDS:
+        raise HTTPException(status_code=401, detail="Webhook timestamp expired")
+
+    signed_payload = f"{ts_str}.".encode("utf-8") + raw_body
+    expected_sig = hmac.new(
+        PAYMENT_WEBHOOK_SECRET.encode("utf-8"), signed_payload, hashlib.sha256
+    ).hexdigest()
+
+    if not hmac.compare_digest(expected_sig, sig_v1):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
+    data = json.loads(raw_body.decode("utf-8"))
+    event_id = data.get("id")
+    event_type = data.get("type")
+    order_id = data.get("data", {}).get("order_id")
+
+    if not event_id or not order_id:
+        raise HTTPException(status_code=400, detail="Missing event id or order_id")
+
+    with get_db() as conn:
+        seen = conn.execute(
+            "SELECT event_id FROM processed_webhooks WHERE event_id = ?", (event_id,)
+        ).fetchone()
+        if seen:
+            return {"status": "duplicate_ignored", "event_id": event_id}
+
+        conn.execute(
+            "INSERT INTO processed_webhooks (event_id, processed_at) VALUES (?, ?)",
+            (event_id, now),
+        )
+
+        if event_type == "payment.succeeded":
+            conn.execute(
+                """
+                UPDATE orders
+                SET payment_status = 'SUCCEEDED', updated_at = ?
+                WHERE id = ?
+                """,
+                (now, order_id),
+            )
+
+    return {"status": "processed", "event_id": event_id, "order_id": order_id}
+
+
+# ----------------- Grounded AI Support (M7) -----------------
+def _tool_get_order_snapshot(order_id: str) -> Optional[dict]:
+    with get_db() as conn:
+        order = conn.execute(
+            "SELECT * FROM orders WHERE id = ?", (order_id,)
+        ).fetchone()
+        if not order:
+            return None
+        snapshot = dict(order)
+        if order["rider_id"]:
+            rider = conn.execute(
+                "SELECT lat, lng, last_seen FROM users WHERE id = ?",
+                (order["rider_id"],),
+            ).fetchone()
+            if rider:
+                snapshot["rider"] = dict(rider)
+        return snapshot
+
+
+@app.post("/api/support/ask")
+def support_ask(payload: SupportAskRequest, user: dict = Depends(get_current_user)):
+    snapshot = _tool_get_order_snapshot(payload.order_id)
+    if not snapshot:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    now = time.time()
+    order_status = snapshot["status"]
+    rider_info = snapshot.get("rider")
+    age_mins = int((now - snapshot["created_at"]) // 60)
+
+    # Classify delay reason strictly from real order data
+    delay_reason = "ON_TIME"
+    if order_status == "PLACED" and snapshot["payment_status"] != "SUCCEEDED":
+        delay_reason = "AWAITING_PAYMENT"
+    elif order_status == "PLACED" and age_mins > 5:
+        delay_reason = "RESTAURANT_CONFIRMATION_DELAY"
+    elif order_status == "ACCEPTED" and age_mins > 20:
+        delay_reason = "KITCHEN_PREP_DELAY"
+    elif order_status == "READY" and not snapshot["rider_id"]:
+        delay_reason = "NO_RIDER_ASSIGNED_YET"
+    elif rider_info and (
+        rider_info["last_seen"] is None
+        or (now - rider_info["last_seen"]) > RIDER_OFFLINE_SECONDS
+    ):
+        delay_reason = "RIDER_OFFLINE_OR_STALE_PING"
+
+    eta_text = "N/A"
+    if rider_info and rider_info.get("lat") is not None:
+        dist = haversine_km(
+            rider_info["lat"],
+            rider_info["lng"],
+            snapshot["drop_lat"],
+            snapshot["drop_lng"],
+        )
+        eta_text = f"{estimate_eta_minutes(dist)} mins"
+
+    answer = (
+        f"Your order {snapshot['id']} is currently '{order_status}' "
+        f"(payment: {snapshot['payment_status']}). "
+    )
+    if snapshot["rider_id"]:
+        answer += f"Rider {snapshot['rider_id']} is assigned with an estimated ETA of {eta_text}. "
+    else:
+        answer += "No rider has been assigned yet. "
+
+    if delay_reason != "ON_TIME":
+        answer += f"Detected ops delay reason: {delay_reason}."
+
+    return {
+        "order_id": snapshot["id"],
+        "status": order_status,
+        "delay_reason": delay_reason,
+        "eta": eta_text,
+        "answer": answer,
+        "grounded_data": {
+            "payment_status": snapshot["payment_status"],
+            "rider_id": snapshot["rider_id"],
+            "age_minutes": age_mins,
+        },
+    }
