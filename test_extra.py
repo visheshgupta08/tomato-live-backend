@@ -97,6 +97,12 @@ def test_illegal_transition_and_ai_tools(monkeypatch):
 
 def test_accept_offer_capacity_race():
     with TestClient(app) as client:
+        from app.database import get_db
+        with get_db() as conn:
+            conn.execute("DELETE FROM offers")
+            conn.execute("DELETE FROM orders")
+            conn.execute("DELETE FROM users WHERE role = 'rider'")
+            conn.commit()
         actors = client.post(
             "/api/eval/actors",
             json={"riders": 1, "restaurants": 1, "customers": 1, "rider_capacity": 1},
@@ -127,11 +133,19 @@ def test_accept_offer_capacity_race():
         create_ready_order(2)
         time.sleep(2.5)
 
-        offers = client.get(
-            f"/api/riders/{rider['id']}/offers",
-            headers={"Authorization": f"Bearer {rider['token']}"},
-        ).json().get("offers", [])
+
+        offers = []
+        for _ in range(10):
+            offers = client.get(
+                f"/api/riders/{rider['id']}/offers",
+                headers={"Authorization": f"Bearer {rider['token']}"},
+            ).json().get("offers", [])
+            if offers:
+                break
+            time.sleep(0.5)
+
         assert len(offers) in (1, 2)
+
         if len(offers) == 2:
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
                 f1 = ex.submit(
