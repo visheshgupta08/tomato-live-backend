@@ -134,7 +134,8 @@ def init_db():
                 lat {real_type},
                 lng {real_type},
                 last_seen {real_type},
-                created_at {real_type}
+                created_at {real_type},
+                CHECK (active_orders >= 0 AND active_orders <= capacity)
             );
 
             CREATE TABLE IF NOT EXISTS orders (

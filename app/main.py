@@ -4,6 +4,8 @@ import hmac
 import json
 import time
 import uuid
+import logging
+import traceback
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -49,6 +51,16 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    tb = traceback.format_exc()
+    with open("errors.log", "a", encoding="utf-8") as f:
+        f.write(f"\n=== {request.method} {request.url.path} ===\n{tb}\n")
+    print(f"500 ERROR on {request.method} {request.url.path}:\n{tb}", flush=True)
+    return JSONResponse(
+        status_code=500,
+        content={"error": {"code": 500, "message": "Internal server error"}},
+    )
 
 # ----------------- Consistent Error Handlers -----------------
 @app.exception_handler(StarletteHTTPException)
