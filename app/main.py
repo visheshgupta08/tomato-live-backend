@@ -345,7 +345,7 @@ async def update_order_status(
             conn.execute(
                 """
                 UPDATE users
-                SET active_orders = MAX(0, active_orders - 1)
+                SET active_orders = CASE WHEN active_orders > 0 THEN active_orders - 1 ELSE 0 END
                 WHERE id = ?
                 """,
                 (order["rider_id"],),
