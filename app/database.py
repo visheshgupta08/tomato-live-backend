@@ -11,15 +11,17 @@ if DATABASE_URL.startswith("postgres://"):
 
 USE_POSTGRES = DATABASE_URL.startswith("postgresql://")
 
+MAX_PG_CONNS = 20
 pg_pool = None
+pg_semaphore = None
 if USE_POSTGRES:
     import psycopg2
     from psycopg2.extras import RealDictCursor
     from psycopg2.pool import ThreadedConnectionPool
 
-    pg_pool = ThreadedConnectionPool(minconn=1, maxconn=20, dsn=DATABASE_URL)
+    pg_pool = ThreadedConnectionPool(minconn=1, maxconn=MAX_PG_CONNS, dsn=DATABASE_URL)
+    pg_semaphore = threading.BoundedSemaphore(MAX_PG_CONNS)
 
-# SQLite ke liye process-level lock (Postgres ke liye zaroorat nahi, pool handle karega)
 db_lock = threading.RLock()
 
 
@@ -74,16 +76,33 @@ class CompatConnection:
 @contextmanager
 def get_db():
     if USE_POSTGRES:
-        raw_conn = pg_pool.getconn()
-        conn = CompatConnection(raw_conn, is_postgres=True)
+        pg_semaphore.acquire()
+        raw_conn = None
+        broken = False
         try:
+            raw_conn = pg_pool.getconn()
+            conn = CompatConnection(raw_conn, is_postgres=True)
             yield conn
             conn.commit()
+        except psycopg2.OperationalError:
+            broken = True
+            if raw_conn:
+                try:
+                    raw_conn.rollback()
+                except Exception:
+                    pass
+            raise
         except Exception:
-            conn.rollback()
+            if raw_conn:
+                try:
+                    raw_conn.rollback()
+                except Exception:
+                    pass
             raise
         finally:
-            pg_pool.putconn(raw_conn)
+            if raw_conn:
+                pg_pool.putconn(raw_conn, close=broken)
+            pg_semaphore.release()
     else:
         with db_lock:
             raw_conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)

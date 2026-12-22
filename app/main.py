@@ -237,7 +237,7 @@ def create_order(
         )
 
         order_id = f"ord_{uuid.uuid4().hex[:12]}"
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO orders (
                 id, idempotency_key, customer_id, restaurant_id, rider_id,
@@ -245,6 +245,7 @@ def create_order(
                 payment_status, created_at, updated_at
             )
             VALUES (?, ?, ?, ?, NULL, 'PLACED', ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+            ON CONFLICT(customer_id, idempotency_key) DO NOTHING
             """,
             (
                 order_id,
@@ -260,11 +261,18 @@ def create_order(
                 now,
             ),
         )
+        
+        if cur.rowcount == 0:
+            existing = conn.execute(
+                "SELECT * FROM orders WHERE customer_id = ? AND idempotency_key = ?",
+                (user["id"], idempotency_key),
+            ).fetchone()
+            return dict(existing)
+        
         created = conn.execute(
             "SELECT * FROM orders WHERE id = ?", (order_id,)
         ).fetchone()
         return dict(created)
-
 
 @app.get("/api/orders/{order_id}")
 def get_order(order_id: str, user: dict = Depends(get_current_user)):
@@ -453,23 +461,30 @@ def accept_offer(
                 status_code=409, detail="Rider has reached maximum capacity"
             )
 
+        # Atomic capacity increment (agar fail hua toh get_db rollback karega)
+        cur = conn.execute(
+            "UPDATE users SET active_orders = active_orders + 1 WHERE id = ? AND active_orders < capacity",
+            (rider_id,),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(
+                status_code=409, detail="Rider has reached maximum capacity"
+            )
+
+        # Atomic order assignment + READY status check (cancel race fix)
         cur = conn.execute(
             """
             UPDATE orders
             SET rider_id = ?, updated_at = ?
-            WHERE id = ? AND rider_id IS NULL
+            WHERE id = ? AND rider_id IS NULL AND status = 'READY'
             """,
             (rider_id, now, offer["order_id"]),
         )
         if cur.rowcount == 0:
             raise HTTPException(
-                status_code=409, detail="Order already assigned to another rider"
+                status_code=409, detail="Order already assigned or no longer READY"
             )
 
-        conn.execute(
-            "UPDATE users SET active_orders = active_orders + 1 WHERE id = ?",
-            (rider_id,),
-        )
         conn.execute(
             "UPDATE offers SET status = 'ACCEPTED' WHERE id = ?", (offer_id,)
         )
@@ -480,6 +495,7 @@ def accept_offer(
             """,
             (offer["order_id"], offer_id),
         )
+
 
     return {
         "status": "assigned",
@@ -506,8 +522,8 @@ async def track_order_sse(
     if not raw_token:
         raise HTTPException(status_code=401, detail="Missing authentication token")
 
-    # Apne app/auth.py wale verify/decode function ko yahan call karo
-    user = decode_access_token(raw_token)  # <-- agar function ka naam alag hai toh bata dena
+    
+    user = decode_access_token(raw_token)  
 
     with get_db() as conn:
         initial_order = conn.execute(
@@ -517,72 +533,67 @@ async def track_order_sse(
             raise HTTPException(status_code=404, detail="Order not found")
         assert_order_access(initial_order, user)
 
+    def _read_track_payload():
+        with get_db() as conn:
+            order = conn.execute(
+                "SELECT * FROM orders WHERE id = ?", (order_id,)
+            ).fetchone()
+            if not order:
+                return None, None
+            payload = {
+                "order_id": order["id"],
+                "status": order["status"],
+                "rider_id": order["rider_id"],
+                "lat": None,
+                "lng": None,
+                "eta_minutes": None,
+                "timestamp": time.time(),
+            }
+            if order["rider_id"]:
+                rider = conn.execute(
+                    "SELECT lat, lng, last_seen FROM users WHERE id = ?",
+                    (order["rider_id"],),
+                ).fetchone()
+                if rider and rider["lat"] is not None and rider["lng"] is not None:
+                    if order["status"] == "PICKED_UP":
+                        dist = haversine_km(
+                            rider["lat"],
+                            rider["lng"],
+                            order["drop_lat"],
+                            order["drop_lng"],
+                        )
+                    else:
+                        dist = haversine_km(
+                            rider["lat"],
+                            rider["lng"],
+                            order["pickup_lat"],
+                            order["pickup_lng"],
+                        ) + haversine_km(
+                            order["pickup_lat"],
+                            order["pickup_lng"],
+                            order["drop_lat"],
+                            order["drop_lng"],
+                        )
+                    payload["lat"] = rider["lat"]
+                    payload["lng"] = rider["lng"]
+                    payload["eta_minutes"] = estimate_eta_minutes(dist)
+                    payload["rider_online"] = (
+                        rider["last_seen"] is not None
+                        and (time.time() - rider["last_seen"]) <= RIDER_OFFLINE_SECONDS
+                    )
+            return order["status"], payload
+
     async def event_stream():
         while True:
             if await request.is_disconnected():
                 return
-
-            with get_db() as conn:
-                order = conn.execute(
-                    "SELECT * FROM orders WHERE id = ?", (order_id,)
-                ).fetchone()
-                if not order:
-                    yield f"event: error\ndata: {json.dumps({'error': 'Order not found'})}\n\n"
-                    return
-
-                payload = {
-                    "order_id": order["id"],
-                    "status": order["status"],
-                    "rider_id": order["rider_id"],
-                    "lat": None,
-                    "lng": None,
-                    "eta_minutes": None,
-                    "timestamp": time.time(),
-                }
-
-                if order["rider_id"]:
-                    rider = conn.execute(
-                        "SELECT lat, lng, last_seen FROM users WHERE id = ?",
-                        (order["rider_id"],),
-                    ).fetchone()
-                    if rider and rider["lat"] is not None and rider["lng"] is not None:
-                        if order["status"] == "PICKED_UP":
-                            dist = haversine_km(
-                                rider["lat"],
-                                rider["lng"],
-                                order["drop_lat"],
-                                order["drop_lng"],
-                            )
-                        else:
-                            # Before pickup: distance to restaurant + restaurant to drop
-                            dist_to_rest = haversine_km(
-                                rider["lat"],
-                                rider["lng"],
-                                order["pickup_lat"],
-                                order["pickup_lng"],
-                            )
-                            dist_rest_to_drop = haversine_km(
-                                order["pickup_lat"],
-                                order["pickup_lng"],
-                                order["drop_lat"],
-                                order["drop_lng"],
-                            )
-                            dist = dist_to_rest + dist_rest_to_drop
-
-                        payload["lat"] = rider["lat"]
-                        payload["lng"] = rider["lng"]
-                        payload["eta_minutes"] = estimate_eta_minutes(dist)
-                        payload["rider_online"] = (
-                            rider["last_seen"] is not None
-                            and (time.time() - rider["last_seen"])
-                            <= RIDER_OFFLINE_SECONDS
-                        )
-
-            yield f"data: {json.dumps(payload)}\n\n"
-
-            if order["status"] in {"DELIVERED", "CANCELLED"}:
+            status, payload = await asyncio.to_thread(_read_track_payload)
+            if payload is None:
+                yield f"event: error\ndata: {json.dumps({'error': 'Order not found'})}\n\n"
                 return
-
+            yield f"data: {json.dumps(payload)}\n\n"
+            if status in {"DELIVERED", "CANCELLED"}:
+                return
             await asyncio.sleep(2.0)
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
@@ -665,10 +676,12 @@ async def payment_webhook(
                 )
 
 
-        conn.execute(
-            "INSERT INTO processed_webhooks (event_id, processed_at) VALUES (?, ?)",
+        cur = conn.execute(
+            "INSERT INTO processed_webhooks (event_id, processed_at) VALUES (?, ?) ON CONFLICT(event_id) DO NOTHING",
             (event_id, now),
         )
+        if cur.rowcount == 0:
+            return {"status": "duplicate_ignored", "event_id": event_id}
 
         if event_type == "payment.succeeded":
             conn.execute(
@@ -681,7 +694,6 @@ async def payment_webhook(
             )
 
     return {"status": "processed", "event_id": event_id, "order_id": order_id}
-
 
 # ----------------- Grounded AI Support (M7) -----------------
 def _tool_get_order_snapshot(order_id: str) -> Optional[dict]:

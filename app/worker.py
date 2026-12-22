@@ -14,7 +14,7 @@ async def dispatch_worker_loop():
     while True:
         order_id = await dispatch_queue.get()
         try:
-            create_offer_for_order(order_id)
+            await asyncio.to_thread(create_offer_for_order, order_id)
         except Exception as e:
             print(f"[dispatch_worker] error for {order_id}: {e}")
         finally:
@@ -24,7 +24,7 @@ async def dispatch_worker_loop():
 async def offer_timeout_sweeper_loop():
     while True:
         try:
-            order_ids = expire_stale_offers_and_redispatch()
+            order_ids = await asyncio.to_thread(expire_stale_offers_and_redispatch)
             for oid in order_ids:
                 await dispatch_queue.put(oid)
         except Exception as e:
