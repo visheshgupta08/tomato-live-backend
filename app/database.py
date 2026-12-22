@@ -1,20 +1,86 @@
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
 
 DB_PATH = "tomato_live.db"
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
+# Render/Heroku kabhi-kabhi 'postgres://' dete hain, psycopg2 ko 'postgresql://' chahiye
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
+USE_POSTGRES = DATABASE_URL.startswith("postgresql://")
+
+if USE_POSTGRES:
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
 
 # Process-level write lock for extra safety under high concurrency
 db_lock = threading.RLock()
 
 
-def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA busy_timeout=30000;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
+class CompatCursor:
+    """Wrapper taaki PostgreSQL par bhi fetchone/fetchall dict-like rows dein."""
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+    def __iter__(self):
+        return iter(self._cursor)
+
+
+class CompatConnection:
+    """SQLite-style .execute('... ? ...', params) ko PostgreSQL par chalaata hai."""
+    def __init__(self, raw_conn, is_postgres: bool):
+        self._conn = raw_conn
+        self._is_postgres = is_postgres
+
+    def execute(self, query: str, params=()):
+        if self._is_postgres:
+            pg_query = query.replace("?", "%s")
+            cur = self._conn.cursor(cursor_factory=RealDictCursor)
+            cur.execute(pg_query, params)
+            return CompatCursor(cur)
+        return self._conn.execute(query, params)
+
+    def executescript(self, script: str):
+        if self._is_postgres:
+            cur = self._conn.cursor()
+            cur.execute(script)
+            return cur
+        return self._conn.executescript(script)
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+
+def get_connection() -> CompatConnection:
+    if USE_POSTGRES:
+        raw_conn = psycopg2.connect(DATABASE_URL)
+        return CompatConnection(raw_conn, is_postgres=True)
+
+    raw_conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
+    raw_conn.row_factory = sqlite3.Row
+    raw_conn.execute("PRAGMA journal_mode=WAL;")
+    raw_conn.execute("PRAGMA busy_timeout=30000;")
+    raw_conn.execute("PRAGMA foreign_keys=ON;")
+    return CompatConnection(raw_conn, is_postgres=False)
 
 
 @contextmanager
@@ -32,18 +98,19 @@ def get_db():
 
 
 def init_db():
+    real_type = "DOUBLE PRECISION" if USE_POSTGRES else "REAL"
     with get_db() as conn:
         conn.executescript(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS users (
                 id TEXT PRIMARY KEY,
                 role TEXT NOT NULL,
                 capacity INTEGER DEFAULT 0,
                 active_orders INTEGER DEFAULT 0,
-                lat REAL,
-                lng REAL,
-                last_seen REAL,
-                created_at REAL
+                lat {real_type},
+                lng {real_type},
+                last_seen {real_type},
+                created_at {real_type}
             );
 
             CREATE TABLE IF NOT EXISTS orders (
@@ -53,14 +120,14 @@ def init_db():
                 restaurant_id TEXT NOT NULL,
                 rider_id TEXT,
                 status TEXT NOT NULL,
-                total REAL NOT NULL,
-                pickup_lat REAL NOT NULL,
-                pickup_lng REAL NOT NULL,
-                drop_lat REAL NOT NULL,
-                drop_lng REAL NOT NULL,
+                total {real_type} NOT NULL,
+                pickup_lat {real_type} NOT NULL,
+                pickup_lng {real_type} NOT NULL,
+                drop_lat {real_type} NOT NULL,
+                drop_lng {real_type} NOT NULL,
                 payment_status TEXT DEFAULT 'PENDING',
-                created_at REAL NOT NULL,
-                updated_at REAL NOT NULL,
+                created_at {real_type} NOT NULL,
+                updated_at {real_type} NOT NULL,
                 UNIQUE(customer_id, idempotency_key)
             );
 
@@ -68,14 +135,14 @@ def init_db():
                 id TEXT PRIMARY KEY,
                 order_id TEXT NOT NULL,
                 rider_id TEXT NOT NULL,
-                status TEXT NOT NULL, -- PENDING, ACCEPTED, EXPIRED, REJECTED
-                created_at REAL NOT NULL,
-                expires_at REAL NOT NULL
+                status TEXT NOT NULL,
+                created_at {real_type} NOT NULL,
+                expires_at {real_type} NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS processed_webhooks (
                 event_id TEXT PRIMARY KEY,
-                processed_at REAL NOT NULL
+                processed_at {real_type} NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
