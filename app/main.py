@@ -7,13 +7,13 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query,Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.auth import create_access_token, get_current_user, require_roles
+from app.auth import create_access_token, get_current_user, require_roles, decode_access_token
 from app.config import (
     DEFAULT_RIDER_CAPACITY,
     ENABLE_EVAL_HOOKS,
@@ -494,8 +494,21 @@ def accept_offer(
 async def track_order_sse(
     order_id: str,
     request: Request,
-    user: dict = Depends(get_current_user),
+    token: Optional[str] = Query(None),
+    authorization: Optional[str] = Header(None),
 ):
+    raw_token = None
+    if authorization and authorization.startswith("Bearer "):
+        raw_token = authorization.split(" ", 1)[1].strip()
+    elif token:
+        raw_token = token.strip()
+
+    if not raw_token:
+        raise HTTPException(status_code=401, detail="Missing authentication token")
+
+    # Apne app/auth.py wale verify/decode function ko yahan call karo
+    user = decode_access_token(raw_token)  # <-- agar function ka naam alag hai toh bata dena
+
     with get_db() as conn:
         initial_order = conn.execute(
             "SELECT * FROM orders WHERE id = ?", (order_id,)
