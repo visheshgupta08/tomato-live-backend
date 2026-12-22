@@ -6,9 +6,11 @@ import time
 import uuid
 import logging
 import traceback
+import os
 from contextlib import asynccontextmanager
 from typing import Optional
 from decimal import Decimal, InvalidOperation
+from app.ai_support import ask_support_agent
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query,Request
 from fastapi.exceptions import RequestValidationError
@@ -879,6 +881,19 @@ def support_ask(payload: SupportAskRequest, user: dict = Depends(get_current_use
     else:
         parts.append(f"Detected ops delay reason: {delay_reason}.")
 
+    answer = " ".join(parts)
+    mode = "deterministic_fallback"
+
+    # Real Gemini function-calling (if GEMINI_API_KEY is configured)
+    if os.getenv("GEMINI_API_KEY", "").strip():
+        ai_result = ask_support_agent(payload.order_id, payload.question)
+        if ai_result.get("mode") == "gemini_function_calling" and ai_result.get("answer"):
+            answer = ai_result["answer"]
+            mode = "gemini_function_calling"
+            for t in ai_result.get("tools_used", []):
+                if t not in tools_called:
+                    tools_called.append(t)
+
     return {
         "order_id": snapshot["id"],
         "question": payload.question,
@@ -886,7 +901,8 @@ def support_ask(payload: SupportAskRequest, user: dict = Depends(get_current_use
         "delay_reason": delay_reason,
         "eta": eta_text,
         "tools_called": tools_called,
-        "answer": " ".join(parts),
+        "answer": answer,
+        "mode": mode,
         "grounded_data": {
             "payment_status": snapshot["payment_status"],
             "rider_id": snapshot["rider_id"],
