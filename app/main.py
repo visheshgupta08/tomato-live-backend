@@ -8,6 +8,7 @@ import logging
 import traceback
 from contextlib import asynccontextmanager
 from typing import Optional
+from decimal import Decimal, InvalidOperation
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query,Request
 from fastapi.exceptions import RequestValidationError
@@ -367,10 +368,16 @@ async def update_order_status(
                 detail="Order cannot be accepted before payment succeeds",
             )
 
-        conn.execute(
-            "UPDATE orders SET status = ?, updated_at = ? WHERE id = ?",
-            (new_status, now, order_id),
+        cur = conn.execute(
+            "UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND status = ?",
+            (new_status, now, order_id, order["status"]),
         )
+        if cur.rowcount == 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Order status changed concurrently; please retry",
+            )
+
 
         # Release rider capacity on DELIVERED or CANCELLED
         if new_status in {"DELIVERED", "CANCELLED"} and order["rider_id"]:
@@ -480,12 +487,26 @@ def accept_offer(
             "SELECT capacity, active_orders, last_seen FROM users WHERE id = ?",
             (rider_id,),
         ).fetchone()
-        if not rider or rider["active_orders"] >= rider["capacity"]:
+        if not rider["last_seen"] or (now - rider["last_seen"]) > 60.0:
+            raise HTTPException(status_code=409, detail="Rider is offline")
+
+
+        # 1. Atomic offer claim + expiry check (transaction commit se pehle dobara check)
+        offer_now = time.time()
+        cur = conn.execute(
+            """
+            UPDATE offers
+            SET status = 'ACCEPTED'
+            WHERE id = ? AND rider_id = ? AND status = 'PENDING' AND expires_at > ?
+            """,
+            (offer_id, rider_id, offer_now),
+        )
+        if cur.rowcount == 0:
             raise HTTPException(
-                status_code=409, detail="Rider has reached maximum capacity"
+                status_code=409, detail="Offer has expired or is no longer pending"
             )
 
-        # Atomic capacity increment (agar fail hua toh get_db rollback karega)
+        # 2. Atomic capacity increment (agar fail hua toh get_db rollback karega)
         cur = conn.execute(
             "UPDATE users SET active_orders = active_orders + 1 WHERE id = ? AND active_orders < capacity",
             (rider_id,),
@@ -495,23 +516,21 @@ def accept_offer(
                 status_code=409, detail="Rider has reached maximum capacity"
             )
 
-        # Atomic order assignment + READY status check (cancel race fix)
+        # 3. Atomic order assignment + READY status check (cancel race fix)
         cur = conn.execute(
             """
             UPDATE orders
             SET rider_id = ?, updated_at = ?
             WHERE id = ? AND rider_id IS NULL AND status = 'READY'
             """,
-            (rider_id, now, offer["order_id"]),
+            (rider_id, offer_now, offer["order_id"]),
         )
         if cur.rowcount == 0:
             raise HTTPException(
                 status_code=409, detail="Order already assigned or no longer READY"
             )
 
-        conn.execute(
-            "UPDATE offers SET status = 'ACCEPTED' WHERE id = ?", (offer_id,)
-        )
+        # 4. Baaki pending offers ko reject karo
         conn.execute(
             """
             UPDATE offers SET status = 'REJECTED'
@@ -520,13 +539,13 @@ def accept_offer(
             (offer["order_id"], offer_id),
         )
 
-
     return {
         "status": "assigned",
         "order_id": offer["order_id"],
         "rider_id": rider_id,
         "offer_id": offer_id,
     }
+
 
 
 # ----------------- Live Tracking SSE (M5) -----------------
@@ -686,19 +705,34 @@ async def payment_webhook(
         if not order:
             raise HTTPException(status_code=404, detail="Order not found")
 
-        if event_type == "payment.succeeded" and amount is not None:
+        if event_type == "payment.succeeded":
+            if amount is None or isinstance(amount, bool):
+                raise HTTPException(
+                    status_code=400, detail="Missing or invalid payment amount"
+                )
             try:
-                amt = float(amount)
-            except (TypeError, ValueError):
-                raise HTTPException(status_code=400, detail="Invalid payment amount format")
-            order_total = float(order["total"])
-            # Rupees (total) ya paise (total * 100) dono accept karo
-            if abs(amt - order_total) > 0.01 and abs(amt - order_total * 100) > 1.0:
+                amt = Decimal(str(amount))
+                order_total = Decimal(str(order["total"]))
+            except (InvalidOperation, TypeError, ValueError):
+                raise HTTPException(
+                    status_code=400, detail="Invalid payment amount format"
+                )
+
+            if not amt.is_finite() or amt <= 0:
+                raise HTTPException(
+                    status_code=400, detail="Payment amount must be a positive finite number"
+                )
+
+            matches_rupees = abs(amt - order_total) <= Decimal("0.01")
+            matches_paise = abs(amt - (order_total * Decimal("100"))) <= Decimal("1")
+            if not (matches_rupees or matches_paise):
                 raise HTTPException(
                     status_code=400,
                     detail="Webhook payment amount does not match order total",
                 )
 
+        if event_type != "payment.succeeded":
+            return {"status": "ignored", "event_id": event_id, "reason": "unsupported_event_type"}
 
         cur = conn.execute(
             "INSERT INTO processed_webhooks (event_id, processed_at) VALUES (?, ?) ON CONFLICT(event_id) DO NOTHING",

@@ -164,6 +164,9 @@ def init_db():
                 created_at {real_type} NOT NULL,
                 expires_at {real_type} NOT NULL
             );
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_offers_one_pending
+            ON offers (order_id) WHERE status = 'PENDING';
+
 
             CREATE TABLE IF NOT EXISTS processed_webhooks (
                 event_id TEXT PRIMARY KEY,

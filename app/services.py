@@ -137,7 +137,6 @@ def create_offer_for_order(order_id: str) -> Optional[dict]:
         ).fetchall()
         excluded = {row["rider_id"] for row in past_offers}
 
-
         rider = find_nearest_available_rider(
             conn, order["pickup_lat"], order["pickup_lng"], excluded
         )
@@ -146,13 +145,25 @@ def create_offer_for_order(order_id: str) -> Optional[dict]:
 
         offer_id = f"off_{uuid.uuid4().hex[:12]}"
         expires_at = now + OFFER_TIMEOUT_SECONDS
-        conn.execute(
-            """
-            INSERT INTO offers (id, order_id, rider_id, status, created_at, expires_at)
-            VALUES (?, ?, ?, 'PENDING', ?, ?)
-            """,
-            (offer_id, order_id, rider["id"], now, expires_at),
-        )
+        try:
+            conn.execute(
+                """
+                INSERT INTO offers (id, order_id, rider_id, status, created_at, expires_at)
+                VALUES (?, ?, ?, 'PENDING', ?, ?)
+                """,
+                (offer_id, order_id, rider["id"], now, expires_at),
+            )
+        except Exception as e:
+            err_msg = str(e).lower()
+            if "unique" in err_msg or "duplicate key" in err_msg:
+                # Kisi aur worker ne just abhi pending offer bana diya
+                existing = conn.execute(
+                    "SELECT * FROM offers WHERE order_id = ? AND status = 'PENDING'",
+                    (order_id,),
+                ).fetchone()
+                return dict(existing) if existing else None
+            raise
+
         return {
             "id": offer_id,
             "order_id": order_id,
@@ -160,6 +171,7 @@ def create_offer_for_order(order_id: str) -> Optional[dict]:
             "status": "PENDING",
             "expires_at": expires_at,
         }
+
 
 
 def expire_stale_offers_and_redispatch() -> list[str]:
