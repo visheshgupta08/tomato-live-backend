@@ -11,6 +11,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.auth import create_access_token, get_current_user, require_roles
 from app.config import (
@@ -50,13 +51,12 @@ app = FastAPI(
 
 
 # ----------------- Consistent Error Handlers -----------------
-@app.exception_handler(HTTPException)
-async def custom_http_exception_handler(request: Request, exc: HTTPException):
+@app.exception_handler(StarletteHTTPException)
+async def custom_http_exception_handler(request: Request, exc: StarletteHTTPException):
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": exc.status_code, "message": str(exc.detail)}},
     )
-
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
@@ -376,15 +376,12 @@ def update_rider_location(
 
     now = time.time()
     with get_db() as conn:
-        rider = conn.execute(
-            "SELECT id FROM users WHERE id = ? AND role = 'rider'", (rider_id,)
-        ).fetchone()
-        if not rider:
-            raise HTTPException(status_code=404, detail="Rider not found")
-        conn.execute(
-            "UPDATE users SET lat = ?, lng = ?, last_seen = ? WHERE id = ?",
+        cur = conn.execute(
+            "UPDATE users SET lat = ?, lng = ?, last_seen = ? WHERE id = ? AND role = 'rider'",
             (payload.lat, payload.lng, now, rider_id),
         )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Rider not found")
     return {"rider_id": rider_id, "lat": payload.lat, "lng": payload.lng, "last_seen": now}
 
 
@@ -642,11 +639,18 @@ async def payment_webhook(
             raise HTTPException(status_code=404, detail="Order not found")
 
         if event_type == "payment.succeeded" and amount is not None:
-            if abs(float(amount) - float(order["total"])) > 0.01:
+            try:
+                amt = float(amount)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="Invalid payment amount format")
+            order_total = float(order["total"])
+            # Rupees (total) ya paise (total * 100) dono accept karo
+            if abs(amt - order_total) > 0.01 and abs(amt - order_total * 100) > 1.0:
                 raise HTTPException(
                     status_code=400,
                     detail="Webhook payment amount does not match order total",
                 )
+
 
         conn.execute(
             "INSERT INTO processed_webhooks (event_id, processed_at) VALUES (?, ?)",

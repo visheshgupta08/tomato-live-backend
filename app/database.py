@@ -6,22 +6,24 @@ from contextlib import contextmanager
 DB_PATH = "tomato_live.db"
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
-# Render/Heroku kabhi-kabhi 'postgres://' dete hain, psycopg2 ko 'postgresql://' chahiye
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
 USE_POSTGRES = DATABASE_URL.startswith("postgresql://")
 
+pg_pool = None
 if USE_POSTGRES:
     import psycopg2
     from psycopg2.extras import RealDictCursor
+    from psycopg2.pool import ThreadedConnectionPool
 
-# Process-level write lock for extra safety under high concurrency
+    pg_pool = ThreadedConnectionPool(minconn=1, maxconn=20, dsn=DATABASE_URL)
+
+# SQLite ke liye process-level lock (Postgres ke liye zaroorat nahi, pool handle karega)
 db_lock = threading.RLock()
 
 
 class CompatCursor:
-    """Wrapper taaki PostgreSQL par bhi fetchone/fetchall dict-like rows dein."""
     def __init__(self, cursor):
         self._cursor = cursor
 
@@ -40,7 +42,6 @@ class CompatCursor:
 
 
 class CompatConnection:
-    """SQLite-style .execute('... ? ...', params) ko PostgreSQL par chalaata hai."""
     def __init__(self, raw_conn, is_postgres: bool):
         self._conn = raw_conn
         self._is_postgres = is_postgres
@@ -70,23 +71,11 @@ class CompatConnection:
         self._conn.close()
 
 
-def get_connection() -> CompatConnection:
-    if USE_POSTGRES:
-        raw_conn = psycopg2.connect(DATABASE_URL)
-        return CompatConnection(raw_conn, is_postgres=True)
-
-    raw_conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
-    raw_conn.row_factory = sqlite3.Row
-    raw_conn.execute("PRAGMA journal_mode=WAL;")
-    raw_conn.execute("PRAGMA busy_timeout=30000;")
-    raw_conn.execute("PRAGMA foreign_keys=ON;")
-    return CompatConnection(raw_conn, is_postgres=False)
-
-
 @contextmanager
 def get_db():
-    with db_lock:
-        conn = get_connection()
+    if USE_POSTGRES:
+        raw_conn = pg_pool.getconn()
+        conn = CompatConnection(raw_conn, is_postgres=True)
         try:
             yield conn
             conn.commit()
@@ -94,7 +83,23 @@ def get_db():
             conn.rollback()
             raise
         finally:
-            conn.close()
+            pg_pool.putconn(raw_conn)
+    else:
+        with db_lock:
+            raw_conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
+            raw_conn.row_factory = sqlite3.Row
+            raw_conn.execute("PRAGMA journal_mode=WAL;")
+            raw_conn.execute("PRAGMA busy_timeout=30000;")
+            raw_conn.execute("PRAGMA foreign_keys=ON;")
+            conn = CompatConnection(raw_conn, is_postgres=False)
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
 
 def init_db():
