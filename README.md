@@ -11,7 +11,7 @@ High-concurrency order dispatch, real-time rider tracking (SSE), signed payment 
   - Concurrent-safe idempotency and webhook replay protection via `INSERT ... ON CONFLICT DO NOTHING`.
 - **Non-blocking Async:** Background dispatch worker (with `queued_ids` deduplication), offer timeout sweeper, and SSE live-tracking reads run via `asyncio.to_thread`.
 - **Security:** Role-based JWT auth, `X-Admin-Bootstrap-Key` guard for minting admin tokens in eval hooks, `?token=` query auth for browser `EventSource` SSE, HMAC-SHA256 webhook signature & timestamp validation, and rupee/paise amount verification.
-- **Grounded Ops Support (`POST /api/support/ask`):** Rule-based deterministic tool routing (`get_order_snapshot`, `check_payment_status`, `check_rider_location`) that always returns the live database status first, hides ETA for terminal states (`DELIVERED`/`CANCELLED`), and reports ops delay reasons without inventing status.
+- **Grounded Ops Support (`POST /api/support/ask`):** Hybrid AI support powered by Google Gemini (`gemini-2.5-flash`) with real function-calling tools (`get_order_status`, `classify_delay_reason`) grounded directly in the database. If `GEMINI_API_KEY` is not set or the LLM call fails, it safely falls back to deterministic rule-based tool routing (`get_order_snapshot`, `check_payment_status`, `check_rider_location`) that returns live DB status, hides ETA for terminal states (`DELIVERED`/`CANCELLED`), and reports ops delay reasons without inventing status.
 
 ## Environment Variables
 Copy `.env.example` to `.env` or configure on Render:
@@ -20,6 +20,7 @@ Copy `.env.example` to `.env` or configure on Render:
 - `ADMIN_BOOTSTRAP_KEY` — secret header (`X-Admin-Bootstrap-Key`) required to mint an admin token via `/api/eval/actors`
 - `PAYMENT_WEBHOOK_SECRET` — HMAC secret for `/api/payments/webhook`
 - `ENABLE_EVAL_HOOKS` — `true` to enable `/api/eval/actors`
+- `GEMINI_API_KEY` — Google Gemini API key for real LLM function-calling in `/api/support/ask` (optional; falls back to deterministic mode if unset)
 
 ## Local Setup & Tests
 ```bash
