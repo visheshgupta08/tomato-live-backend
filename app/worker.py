@@ -2,12 +2,15 @@ import asyncio
 from app.services import create_offer_for_order, expire_stale_offers_and_redispatch
 
 dispatch_queue: asyncio.Queue[str] = asyncio.Queue()
+queued_ids: set[str] = set()
 _worker_task: asyncio.Task | None = None
 _sweeper_task: asyncio.Task | None = None
 
 
 async def enqueue_order_for_dispatch(order_id: str):
-    await dispatch_queue.put(order_id)
+    if order_id not in queued_ids:
+        queued_ids.add(order_id)
+        await dispatch_queue.put(order_id)
 
 
 async def dispatch_worker_loop():
@@ -18,6 +21,7 @@ async def dispatch_worker_loop():
         except Exception as e:
             print(f"[dispatch_worker] error for {order_id}: {e}")
         finally:
+            queued_ids.discard(order_id)
             dispatch_queue.task_done()
 
 
@@ -26,7 +30,7 @@ async def offer_timeout_sweeper_loop():
         try:
             order_ids = await asyncio.to_thread(expire_stale_offers_and_redispatch)
             for oid in order_ids:
-                await dispatch_queue.put(oid)
+                await enqueue_order_for_dispatch(oid)
         except Exception as e:
             print(f"[offer_sweeper] error: {e}")
         await asyncio.sleep(2.0)

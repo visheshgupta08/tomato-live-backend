@@ -131,7 +131,10 @@ def root():
 
 # ----------------- Automated Eval Hook -----------------
 @app.post("/api/eval/actors")
-def create_eval_actors(payload: EvalActorsRequest):
+def create_eval_actors(
+    payload: EvalActorsRequest,
+    x_admin_bootstrap_key: Optional[str] = Header(None, alias="X-Admin-Bootstrap-Key"),
+):
     if not ENABLE_EVAL_HOOKS:
         raise HTTPException(status_code=403, detail="Eval hooks are disabled")
 
@@ -178,15 +181,21 @@ def create_eval_actors(payload: EvalActorsRequest):
                 (uid, payload.near.lat + 0.01, payload.near.lng + 0.01, now, now),
             )
             customers_out.append({"id": uid, "token": token})
-    admin_uid = f"admin_{uuid.uuid4().hex[:8]}"
-    admin_token = create_access_token(admin_uid, "admin")
 
-    return {
+    import os
+
+    resp = {
         "riders": riders_out,
         "restaurants": restaurants_out,
         "customers": customers_out,
-        "admin": {"id": admin_uid, "role": "admin", "token": admin_token},
     }
+    expected_key = os.getenv("ADMIN_BOOTSTRAP_KEY")
+    if expected_key and x_admin_bootstrap_key == expected_key:
+        admin_uid = f"admin_{uuid.uuid4().hex[:8]}"
+        admin_token = create_access_token(admin_uid, "admin")
+        resp["admin"] = {"id": admin_uid, "role": "admin", "token": admin_token}
+
+    return resp
 
 
 # ----------------- Orders (M2) -----------------
@@ -789,17 +798,24 @@ def support_ask(payload: SupportAskRequest, user: dict = Depends(get_current_use
     ):
         delay_reason = "RIDER_OFFLINE_OR_STALE_PING"
 
-    parts = []
+    parts = [
+        f"Your order {snapshot['id']} is currently '{order_status}' "
+        f"(payment: {snapshot['payment_status']})."
+    ]
     eta_text = "N/A"
 
     if any(w in q for w in ["pay", "payment", "refund", "money", "charge", "paid"]):
         tools_called.append("check_payment_status")
         pay = _tool_check_payment_status(snapshot)
-        parts.append(
-            f"Payment status is {pay['payment_status']} for total ₹{pay['total']}."
-        )
+        parts.append(f"Total amount: ₹{pay['total']}.")
 
-    if any(w in q for w in ["where", "rider", "eta", "late", "delay", "time", "long", "track"]):
+    if order_status in {"DELIVERED", "CANCELLED"}:
+        parts.append(
+            f"This order is already {order_status.lower()}, so no active ETA applies."
+        )
+    elif any(
+        w in q for w in ["where", "rider", "eta", "late", "delay", "time", "long", "track"]
+    ):
         tools_called.append("check_rider_location")
         loc = _tool_check_rider_location(snapshot)
         eta_text = loc["eta"]
@@ -811,18 +827,10 @@ def support_ask(payload: SupportAskRequest, user: dict = Depends(get_current_use
         else:
             parts.append("No rider has been assigned yet.")
 
-    if not parts:
-        parts.append(
-            f"Your order {snapshot['id']} is currently '{order_status}' "
-            f"(payment: {snapshot['payment_status']})."
-        )
-        if snapshot["rider_id"]:
-            tools_called.append("check_rider_location")
-            loc = _tool_check_rider_location(snapshot)
-            eta_text = loc["eta"]
-            parts.append(f"Rider {snapshot['rider_id']} ETA: {eta_text}.")
-
-    if delay_reason != "ON_TIME":
+    if delay_reason == "ON_TIME":
+        if any(w in q for w in ["late", "delay", "slow", "why"]):
+            parts.append("Your order is currently on time; no delay has been detected.")
+    else:
         parts.append(f"Detected ops delay reason: {delay_reason}.")
 
     return {

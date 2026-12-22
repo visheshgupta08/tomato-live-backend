@@ -10,6 +10,7 @@ BASE_URL = os.getenv("BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 WEBHOOK_SECRET = os.getenv("PAYMENT_WEBHOOK_SECRET", "whsec_aiopen_r2_test")
 NUM_RIDERS = 100
 NUM_ORDERS = 300
+RIDER_CAPACITY = 2
 
 
 def sign_webhook(body_bytes: bytes) -> str:
@@ -24,14 +25,13 @@ def sign_webhook(body_bytes: bytes) -> str:
 async def run_simulation():
     start = time.time()
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=30.0) as client:
-        # 1. Seed 100 riders, 10 restaurants, 50 customers
         r = await client.post(
             "/api/eval/actors",
             json={
                 "riders": NUM_RIDERS,
                 "restaurants": 10,
                 "customers": 50,
-                "rider_capacity": 4,
+                "rider_capacity": RIDER_CAPACITY,
             },
         )
         r.raise_for_status()
@@ -39,9 +39,10 @@ async def run_simulation():
         riders = actors["riders"]
         restaurants = actors["restaurants"]
         customers = actors["customers"]
-        print(f"[1/4] Seeded {len(riders)} riders, {len(restaurants)} restaurants, {len(customers)} customers")
+        print(f"[1/4] Seeded {len(riders)} riders (cap={RIDER_CAPACITY}), {len(restaurants)} restaurants, {len(customers)} customers")
 
-        # 2. Create 300 orders concurrently
+        order_map = {}
+
         async def place_pay_ready(i: int):
             cust = customers[i % len(customers)]
             rest = restaurants[i % len(restaurants)]
@@ -54,76 +55,82 @@ async def run_simulation():
                 json={"restaurant_id": rest["id"], "total": 250.0},
             )
             if ord_resp.status_code != 201:
-                return None
-            order_id = ord_resp.json()["id"]
+                return
+            oid = ord_resp.json()["id"]
+            order_map[oid] = cust["token"]
 
-            # Pay via signed webhook
             wh_body = json.dumps(
                 {
                     "id": f"evt_sim_{i}_{int(start)}",
                     "type": "payment.succeeded",
-                    "data": {"order_id": order_id, "amount": 250.0},
+                    "data": {"order_id": oid, "amount": 250.0},
                 }
             ).encode("utf-8")
-            wh_resp = await client.post(
+            await client.post(
                 "/api/payments/webhook",
                 content=wh_body,
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Signature": sign_webhook(wh_body),
-                },
+                headers={"Content-Type": "application/json", "X-Signature": sign_webhook(wh_body)},
             )
-            if wh_resp.status_code != 200:
-                return None
-
-            # Restaurant ACCEPTED -> READY
-            rest_headers = {"Authorization": f"Bearer {rest['token']}"}
-            await client.post(
-                f"/api/orders/{order_id}/status",
-                headers=rest_headers,
-                json={"status": "ACCEPTED"},
-            )
-            await client.post(
-                f"/api/orders/{order_id}/status",
-                headers=rest_headers,
-                json={"status": "READY"},
-            )
-            return order_id
+            rest_h = {"Authorization": f"Bearer {rest['token']}"}
+            await client.post(f"/api/orders/{oid}/status", headers=rest_h, json={"status": "ACCEPTED"})
+            await client.post(f"/api/orders/{oid}/status", headers=rest_h, json={"status": "READY"})
 
         sem = asyncio.Semaphore(25)
-
-        async def bounded_place(i: int):
+        async def bounded_place(i):
             async with sem:
-                return await place_pay_ready(i)
+                await place_pay_ready(i)
 
-        order_ids = await asyncio.gather(*(bounded_place(i) for i in range(NUM_ORDERS)))
-        created_count = sum(1 for oid in order_ids if oid)
-        print(f"[2/4] Created, paid, and marked READY: {created_count}/{NUM_ORDERS} orders")
+        await asyncio.gather(*(bounded_place(i) for i in range(NUM_ORDERS)))
+        print(f"[2/4] Created/paid/READY: {len(order_map)}/{NUM_ORDERS} orders")
 
-        # 3. Wait briefly for background dispatcher to assign offers
-        await asyncio.sleep(3.0)
+        accepted_orders: dict[str, str] = {}
+        rider_active: dict[str, int] = {rd["id"]: 0 for rd in riders}
+        double_accept_errors = 0
+        capacity_violations = 0
+        delivered = 0
 
-        # 4. Riders poll & accept offers
-        accepted = 0
+        async def rider_tick(rd: dict, lat_offset: float):
+            nonlocal double_accept_errors, capacity_violations, delivered
+            headers = {"Authorization": f"Bearer {rd['token']}"}
+            # Location ping
+            await client.post(
+                f"/api/riders/{rd['id']}/location",
+                headers=headers,
+                json={"lat": 28.6139 + lat_offset, "lng": 77.2090 + lat_offset},
+            )
+            # Poll & accept
+            resp = await client.get(f"/api/riders/{rd['id']}/offers", headers=headers)
+            if resp.status_code == 200:
+                for off in resp.json().get("offers", []):
+                    acc = await client.post(
+                        f"/api/riders/{rd['id']}/offers/{off['offer_id']}/accept",
+                        headers=headers,
+                    )
+                    if acc.status_code == 200:
+                        oid = off["order_id"]
+                        if oid in accepted_orders and accepted_orders[oid] != rd["id"]:
+                            double_accept_errors += 1
+                        accepted_orders[oid] = rd["id"]
+                        rider_active[rd["id"]] += 1
+                        if rider_active[rd["id"]] > RIDER_CAPACITY:
+                            capacity_violations += 1
+                        # Pickup & deliver to free capacity
+                        await client.post(f"/api/orders/{oid}/status", headers=headers, json={"status": "PICKED_UP"})
+                        deliv = await client.post(f"/api/orders/{oid}/status", headers=headers, json={"status": "DELIVERED"})
+                        if deliv.status_code == 200:
+                            rider_active[rd["id"]] -= 1
+                            delivered += 1
 
-        async def accept_rider_offers(rider: dict):
-            nonlocal accepted
-            headers = {"Authorization": f"Bearer {rider['token']}"}
-            resp = await client.get(f"/api/riders/{rider['id']}/offers", headers=headers)
-            if resp.status_code != 200:
-                return
-            for offer in resp.json().get("offers", []):
-                acc = await client.post(
-                    f"/api/riders/{rider['id']}/offers/{offer['offer_id']}/accept",
-                    headers=headers,
-                )
-                if acc.status_code == 200:
-                    accepted += 1
+        # Run 3 rounds (5s apart) to drain queue
+        for rnd in range(3):
+            await asyncio.sleep(3.0)
+            await asyncio.gather(*(rider_tick(rd, rnd * 0.0005) for rd in riders))
+            print(f"[3/4] Round {rnd + 1}: delivered={delivered}, unique_accepted={len(accepted_orders)}")
 
-        await asyncio.gather(*(accept_rider_offers(rd) for rd in riders))
         elapsed = time.time() - start
-        print(f"[3/4] Offers accepted by riders: {accepted}")
-        print(f"[4/4] Simulation finished in {elapsed:.2f}s")
+        print(f"[4/4] Done in {elapsed:.2f}s | double_accept={double_accept_errors} | capacity_violations={capacity_violations}")
+        assert double_accept_errors == 0, "Double accept detected!"
+        assert capacity_violations == 0, "Rider capacity exceeded!"
 
 
 if __name__ == "__main__":

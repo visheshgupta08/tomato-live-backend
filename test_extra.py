@@ -5,6 +5,7 @@ import time
 from fastapi.testclient import TestClient
 from app.main import app
 from app.config import PAYMENT_WEBHOOK_SECRET
+import concurrent.futures
 
 
 def _sign(body: bytes) -> str:
@@ -17,16 +18,19 @@ def _sign(body: bytes) -> str:
     return f"t={ts},v1={sig}"
 
 
-def test_illegal_transition_and_ai_tools():
+def test_illegal_transition_and_ai_tools(monkeypatch):
+    monkeypatch.setenv("ADMIN_BOOTSTRAP_KEY", "test-admin-key")
     with TestClient(app) as client:
         actors = client.post(
             "/api/eval/actors",
+            headers={"X-Admin-Bootstrap-Key": "test-admin-key"},
             json={"riders": 1, "restaurants": 1, "customers": 1},
         ).json()
 
         cust = actors["customers"][0]
         rest = actors["restaurants"][0]
         admin = actors["admin"]
+
 
         # Create order
         ord_res = client.post(
@@ -85,5 +89,60 @@ def test_illegal_transition_and_ai_tools():
             headers={"Authorization": f"Bearer {cust['token']}"},
             json={"order_id": order_id, "question": "Where is my rider and what is the ETA?"},
         )
+        assert "PLACED" in ai_eta.json()["answer"]
         assert ai_eta.status_code == 200
         assert "check_rider_location" in ai_eta.json()["tools_called"]
+
+
+
+def test_accept_offer_capacity_race():
+    with TestClient(app) as client:
+        actors = client.post(
+            "/api/eval/actors",
+            json={"riders": 1, "restaurants": 1, "customers": 1, "rider_capacity": 1},
+        ).json()
+        rider = actors["riders"][0]
+        rest = actors["restaurants"][0]
+        cust = actors["customers"][0]
+
+        def create_ready_order(idx):
+            o = client.post(
+                "/api/orders",
+                headers={"Authorization": f"Bearer {cust['token']}", "Idempotency-Key": f"race-{idx}-{time.time()}"},
+                json={"restaurant_id": rest["id"], "total": 100.0},
+            ).json()
+            oid = o["id"]
+            body = json.dumps({
+                "id": f"evt_race_{idx}_{int(time.time()*1000)}",
+                "type": "payment.succeeded",
+                "data": {"order_id": oid, "amount": 100.0},
+            }).encode("utf-8")
+            client.post("/api/payments/webhook", content=body, headers={"Content-Type": "application/json", "X-Signature": _sign(body)})
+            rh = {"Authorization": f"Bearer {rest['token']}"}
+            client.post(f"/api/orders/{oid}/status", headers=rh, json={"status": "ACCEPTED"})
+            client.post(f"/api/orders/{oid}/status", headers=rh, json={"status": "READY"})
+            return oid
+
+        create_ready_order(1)
+        create_ready_order(2)
+        time.sleep(2.5)
+
+        offers = client.get(
+            f"/api/riders/{rider['id']}/offers",
+            headers={"Authorization": f"Bearer {rider['token']}"},
+        ).json().get("offers", [])
+        assert len(offers) in (1, 2)
+        if len(offers) == 2:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                f1 = ex.submit(
+                    client.post,
+                    f"/api/riders/{rider['id']}/offers/{offers[0]['offer_id']}/accept",
+                    headers={"Authorization": f"Bearer {rider['token']}"},
+                )
+                f2 = ex.submit(
+                    client.post,
+                    f"/api/riders/{rider['id']}/offers/{offers[1]['offer_id']}/accept",
+                    headers={"Authorization": f"Bearer {rider['token']}"},
+                )
+                codes = sorted([f1.result().status_code, f2.result().status_code])
+                assert codes == [200, 409]
