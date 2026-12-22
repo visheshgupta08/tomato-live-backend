@@ -126,11 +126,17 @@ def create_offer_for_order(order_id: str) -> Optional[dict]:
             (order_id, now),
         )
 
-        # Exclude riders who already received an offer for this order
+        # Exclude riders who have a pending offer or received an offer in the last 2 minutes
+        recent_cutoff = now - 120.0
         past_offers = conn.execute(
-            "SELECT rider_id FROM offers WHERE order_id = ?", (order_id,)
+            """
+            SELECT rider_id FROM offers
+            WHERE order_id = ? AND (status = 'PENDING' OR created_at > ?)
+            """,
+            (order_id, recent_cutoff),
         ).fetchall()
         excluded = {row["rider_id"] for row in past_offers}
+
 
         rider = find_nearest_available_rider(
             conn, order["pickup_lat"], order["pickup_lng"], excluded

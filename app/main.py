@@ -178,11 +178,14 @@ def create_eval_actors(payload: EvalActorsRequest):
                 (uid, payload.near.lat + 0.01, payload.near.lng + 0.01, now, now),
             )
             customers_out.append({"id": uid, "token": token})
+    admin_uid = f"admin_{uuid.uuid4().hex[:8]}"
+    admin_token = create_access_token(admin_uid, "admin")
 
     return {
         "riders": riders_out,
         "restaurants": restaurants_out,
         "customers": customers_out,
+        "admin": {"id": admin_uid, "role": "admin", "token": admin_token},
     }
 
 
@@ -261,7 +264,7 @@ def create_order(
                 now,
             ),
         )
-        
+
         if cur.rowcount == 0:
             existing = conn.execute(
                 "SELECT * FROM orders WHERE customer_id = ? AND idempotency_key = ?",
@@ -714,8 +717,51 @@ def _tool_get_order_snapshot(order_id: str) -> Optional[dict]:
         return snapshot
 
 
+def _tool_check_rider_location(snapshot: dict) -> dict:
+    rider_info = snapshot.get("rider")
+    if not rider_info or rider_info.get("lat") is None:
+        return {"online": False, "eta": "N/A", "note": "No rider location available"}
+    online = (
+        rider_info.get("last_seen") is not None
+        and (time.time() - rider_info["last_seen"]) <= RIDER_OFFLINE_SECONDS
+    )
+    if snapshot["status"] == "PICKED_UP":
+        dist = haversine_km(
+            rider_info["lat"],
+            rider_info["lng"],
+            snapshot["drop_lat"],
+            snapshot["drop_lng"],
+        )
+    else:
+        dist = haversine_km(
+            rider_info["lat"],
+            rider_info["lng"],
+            snapshot["pickup_lat"],
+            snapshot["pickup_lng"],
+        ) + haversine_km(
+            snapshot["pickup_lat"],
+            snapshot["pickup_lng"],
+            snapshot["drop_lat"],
+            snapshot["drop_lng"],
+        )
+    return {
+        "online": online,
+        "lat": rider_info["lat"],
+        "lng": rider_info["lng"],
+        "eta": f"{estimate_eta_minutes(dist)} mins",
+    }
+
+
+def _tool_check_payment_status(snapshot: dict) -> dict:
+    return {
+        "payment_status": snapshot["payment_status"],
+        "total": snapshot["total"],
+    }
+
+
 @app.post("/api/support/ask")
 def support_ask(payload: SupportAskRequest, user: dict = Depends(get_current_user)):
+    tools_called = ["get_order_snapshot"]
     snapshot = _tool_get_order_snapshot(payload.order_id)
     if not snapshot:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -723,6 +769,7 @@ def support_ask(payload: SupportAskRequest, user: dict = Depends(get_current_use
     assert_order_access(snapshot, user)
 
     now = time.time()
+    q = payload.question.lower()
     order_status = snapshot["status"]
     rider_info = snapshot.get("rider")
     age_mins = int((now - snapshot["created_at"]) // 60)
@@ -742,34 +789,50 @@ def support_ask(payload: SupportAskRequest, user: dict = Depends(get_current_use
     ):
         delay_reason = "RIDER_OFFLINE_OR_STALE_PING"
 
+    parts = []
     eta_text = "N/A"
-    if rider_info and rider_info.get("lat") is not None:
-        dist = haversine_km(
-            rider_info["lat"],
-            rider_info["lng"],
-            snapshot["drop_lat"],
-            snapshot["drop_lng"],
-        )
-        eta_text = f"{estimate_eta_minutes(dist)} mins"
 
-    answer = (
-        f"Your order {snapshot['id']} is currently '{order_status}' "
-        f"(payment: {snapshot['payment_status']}). "
-    )
-    if snapshot["rider_id"]:
-        answer += f"Rider {snapshot['rider_id']} is assigned with an estimated ETA of {eta_text}. "
-    else:
-        answer += "No rider has been assigned yet. "
+    if any(w in q for w in ["pay", "payment", "refund", "money", "charge", "paid"]):
+        tools_called.append("check_payment_status")
+        pay = _tool_check_payment_status(snapshot)
+        parts.append(
+            f"Payment status is {pay['payment_status']} for total ₹{pay['total']}."
+        )
+
+    if any(w in q for w in ["where", "rider", "eta", "late", "delay", "time", "long", "track"]):
+        tools_called.append("check_rider_location")
+        loc = _tool_check_rider_location(snapshot)
+        eta_text = loc["eta"]
+        if snapshot["rider_id"]:
+            status_word = "online" if loc["online"] else "offline/stale"
+            parts.append(
+                f"Rider {snapshot['rider_id']} is {status_word} with an estimated ETA of {eta_text}."
+            )
+        else:
+            parts.append("No rider has been assigned yet.")
+
+    if not parts:
+        parts.append(
+            f"Your order {snapshot['id']} is currently '{order_status}' "
+            f"(payment: {snapshot['payment_status']})."
+        )
+        if snapshot["rider_id"]:
+            tools_called.append("check_rider_location")
+            loc = _tool_check_rider_location(snapshot)
+            eta_text = loc["eta"]
+            parts.append(f"Rider {snapshot['rider_id']} ETA: {eta_text}.")
 
     if delay_reason != "ON_TIME":
-        answer += f"Detected ops delay reason: {delay_reason}."
+        parts.append(f"Detected ops delay reason: {delay_reason}.")
 
     return {
         "order_id": snapshot["id"],
+        "question": payload.question,
         "status": order_status,
         "delay_reason": delay_reason,
         "eta": eta_text,
-        "answer": answer,
+        "tools_called": tools_called,
+        "answer": " ".join(parts),
         "grounded_data": {
             "payment_status": snapshot["payment_status"],
             "rider_id": snapshot["rider_id"],

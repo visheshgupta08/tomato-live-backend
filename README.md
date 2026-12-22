@@ -1,30 +1,34 @@
-# Tomato Live — Order Dispatch & Live Tracking Backend
+# Tomato Live Backend
 
-High-concurrency order dispatch, real-time rider tracking (SSE), signed payment webhooks, and grounded AI support backend built with **FastAPI** and **SQLite (WAL mode)**.
+High-concurrency order dispatch, real-time rider tracking (SSE), signed payment webhooks, and grounded AI support backend built with **FastAPI**, **PostgreSQL** (production via `psycopg2` `ThreadedConnectionPool`), and **SQLite** (local dev).
 
-## Tech Stack
-- **Framework:** FastAPI (Python 3.11+)
-- **Database:** SQLite with WAL mode & atomic write locking (`threading.RLock`)
-- **Async Worker:** `asyncio.Queue` background dispatch worker + offer timeout sweeper
-- **Real-time Tracking:** Server-Sent Events (SSE)
-- **Auth:** JWT with role-based access control (`customer`, `restaurant`, `rider`, `admin`)
-- **Docs:** Interactive OpenAPI docs at `/docs`
+## Key Features
+- **Dual Database Mode:** Uses PostgreSQL automatically when `DATABASE_URL` is set, otherwise falls back to local SQLite (`WAL` mode).
+- **Concurrency & Race Safety:**
+  - `ThreadedConnectionPool` wrapped with `BoundedSemaphore(20)` and dead-connection cleanup on `OperationalError`.
+  - Atomic rider capacity check (`UPDATE users SET active_orders = active_orders + 1 WHERE id = ? AND active_orders < capacity`).
+  - Atomic order assignment (`WHERE id = ? AND rider_id IS NULL AND status = 'READY'`).
+  - Concurrent-safe idempotency and webhook replay protection via `INSERT ... ON CONFLICT DO NOTHING`.
+- **Non-blocking Async:** Background dispatch worker, offer timeout sweeper, and SSE live-tracking reads run via `asyncio.to_thread`.
+- **Security:** Role-based JWT auth, `?token=` query auth for browser `EventSource` SSE, HMAC-SHA256 webhook signature & timestamp validation, and rupee/paise amount verification.
+- **Grounded AI Support (`POST /api/support/ask`):** Question-aware tool routing (`get_order_snapshot`, `check_payment_status`, `check_rider_location`) with deterministic ops delay diagnostics.
 
-## API Endpoints
-- `POST /api/orders` (requires `Idempotency-Key` header)
-- `GET /api/orders/{id}`
-- `POST /api/orders/{id}/status` (`PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED` / `CANCELLED`)
-- `POST /api/riders/{id}/location` (high-frequency pings; silent > 60s = offline)
-- `GET /api/riders/{id}/offers`
-- `POST /api/riders/{id}/offers/{offerId}/accept` (30s timeout, atomic single-assignment)
-- `GET /api/orders/{id}/track` (SSE stream with live rider coordinates & ETA)
-- `POST /api/payments/webhook` (HMAC-SHA256 signature verification & replay protection)
-- `POST /api/support/ask` (grounded answers from real order data + delay classification)
-- `POST /api/eval/actors` (controlled by `ENABLE_EVAL_HOOKS`)
+## Environment Variables
+Copy `.env.example` to `.env` or configure on Render:
+- `DATABASE_URL` — PostgreSQL connection string (leave blank for local SQLite)
+- `ENABLE_EVAL_HOOKS` — `true` to enable `/api/eval/actors` (includes `admin` token)
+- `JWT_SECRET` — fixed random secret string
+- `PAYMENT_WEBHOOK_SECRET` — HMAC secret for `/api/payments/webhook`
 
-## Running Locally
+## Local Setup & Tests
 ```bash
-python -m venv venv
-.\venv\Scripts\activate
 pip install -r requirements.txt
+pytest -v
 uvicorn app.main:app --reload
+```
+
+## Load Simulator
+With the server running on port 8000:
+```bash
+python simulator.py
+```
