@@ -5,8 +5,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from fastapi.testclient import TestClient
 from app.main import app
+from app.database import init_db
 from app.config import PAYMENT_WEBHOOK_SECRET
 
+init_db()
 client = TestClient(app)
 
 
@@ -82,7 +84,7 @@ def test_full_flow_and_concurrency():
             headers={"Authorization": f"Bearer {rest['token']}"},
             json={"status": "DELIVERED"},
         ).status_code
-        == 400
+        == 403
     )  # illegal transition
 
     assert (

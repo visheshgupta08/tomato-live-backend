@@ -48,7 +48,7 @@ def init_db():
 
             CREATE TABLE IF NOT EXISTS orders (
                 id TEXT PRIMARY KEY,
-                idempotency_key TEXT UNIQUE,
+                idempotency_key TEXT,
                 customer_id TEXT NOT NULL,
                 restaurant_id TEXT NOT NULL,
                 rider_id TEXT,
@@ -60,7 +60,8 @@ def init_db():
                 drop_lng REAL NOT NULL,
                 payment_status TEXT DEFAULT 'PENDING',
                 created_at REAL NOT NULL,
-                updated_at REAL NOT NULL
+                updated_at REAL NOT NULL,
+                UNIQUE(customer_id, idempotency_key)
             );
 
             CREATE TABLE IF NOT EXISTS offers (

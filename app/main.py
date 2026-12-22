@@ -7,7 +7,8 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -48,13 +49,41 @@ app = FastAPI(
 )
 
 
-# Consistent error format
+# ----------------- Consistent Error Handlers -----------------
 @app.exception_handler(HTTPException)
 async def custom_http_exception_handler(request: Request, exc: HTTPException):
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": exc.status_code, "message": str(exc.detail)}},
     )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": {
+                "code": 422,
+                "message": "Request validation failed",
+                "details": exc.errors(),
+            }
+        },
+    )
+
+
+# ----------------- Helpers -----------------
+def assert_order_access(order, user: dict):
+    """Allow only admin, the order's customer, its restaurant, or its assigned rider."""
+    if user["role"] == "admin":
+        return
+    if user["role"] == "customer" and order["customer_id"] == user["id"]:
+        return
+    if user["role"] == "restaurant" and order["restaurant_id"] == user["id"]:
+        return
+    if user["role"] == "rider" and order["rider_id"] == user["id"]:
+        return
+    raise HTTPException(status_code=403, detail="Not authorized to access this order")
 
 
 # ----------------- Pydantic Schemas -----------------
@@ -74,10 +103,10 @@ class EvalActorsRequest(BaseModel):
 class CreateOrderRequest(BaseModel):
     restaurant_id: str
     total: float = Field(..., gt=0)
-    pickup_lat: float = 28.6139
-    pickup_lng: float = 77.2090
-    drop_lat: float = 28.6289
-    drop_lng: float = 77.2190
+    pickup_lat: Optional[float] = None
+    pickup_lng: Optional[float] = None
+    drop_lat: Optional[float] = None
+    drop_lng: Optional[float] = None
 
 
 class UpdateStatusRequest(BaseModel):
@@ -171,11 +200,41 @@ def create_order(
 
     now = time.time()
     with get_db() as conn:
+        # Per-customer idempotency check
         existing = conn.execute(
-            "SELECT * FROM orders WHERE idempotency_key = ?", (idempotency_key,)
+            "SELECT * FROM orders WHERE customer_id = ? AND idempotency_key = ?",
+            (user["id"], idempotency_key),
         ).fetchone()
         if existing:
             return dict(existing)
+
+        restaurant = conn.execute(
+            "SELECT id, lat, lng FROM users WHERE id = ? AND role = 'restaurant'",
+            (payload.restaurant_id,),
+        ).fetchone()
+        if not restaurant:
+            raise HTTPException(status_code=404, detail="Restaurant not found")
+
+        customer = conn.execute(
+            "SELECT lat, lng FROM users WHERE id = ?", (user["id"],)
+        ).fetchone()
+
+        pickup_lat = (
+            payload.pickup_lat if payload.pickup_lat is not None else restaurant["lat"]
+        )
+        pickup_lng = (
+            payload.pickup_lng if payload.pickup_lng is not None else restaurant["lng"]
+        )
+        drop_lat = (
+            payload.drop_lat
+            if payload.drop_lat is not None
+            else (customer["lat"] if customer and customer["lat"] is not None else pickup_lat + 0.01)
+        )
+        drop_lng = (
+            payload.drop_lng
+            if payload.drop_lng is not None
+            else (customer["lng"] if customer and customer["lng"] is not None else pickup_lng + 0.01)
+        )
 
         order_id = f"ord_{uuid.uuid4().hex[:12]}"
         conn.execute(
@@ -193,10 +252,10 @@ def create_order(
                 user["id"],
                 payload.restaurant_id,
                 payload.total,
-                payload.pickup_lat,
-                payload.pickup_lng,
-                payload.drop_lat,
-                payload.drop_lng,
+                pickup_lat,
+                pickup_lng,
+                drop_lat,
+                drop_lng,
                 now,
                 now,
             ),
@@ -215,6 +274,7 @@ def get_order(order_id: str, user: dict = Depends(get_current_user)):
         ).fetchone()
         if not order:
             raise HTTPException(status_code=404, detail="Order not found")
+        assert_order_access(order, user)
         return dict(order)
 
 
@@ -222,7 +282,7 @@ def get_order(order_id: str, user: dict = Depends(get_current_user)):
 async def update_order_status(
     order_id: str,
     payload: UpdateStatusRequest,
-    user: dict = Depends(require_roles("restaurant", "rider")),
+    user: dict = Depends(require_roles("restaurant", "rider", "customer")),
 ):
     new_status = payload.status.upper()
     now = time.time()
@@ -235,13 +295,40 @@ async def update_order_status(
         if not order:
             raise HTTPException(status_code=404, detail="Order not found")
 
+        assert_order_access(order, user)
+
+        # Strict role-based state transition rules
+        role = user["role"]
+        if role == "customer":
+            if new_status != "CANCELLED" or order["status"] not in {"PLACED", "ACCEPTED"}:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Customers can only cancel orders in PLACED or ACCEPTED status",
+                )
+        elif role == "restaurant":
+            if new_status not in {"ACCEPTED", "READY", "CANCELLED"}:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Restaurants can only set status to ACCEPTED, READY, or CANCELLED",
+                )
+        elif role == "rider":
+            if new_status not in {"PICKED_UP", "DELIVERED"}:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Riders can only set status to PICKED_UP or DELIVERED",
+                )
+            if not order["rider_id"] or order["rider_id"] != user["id"]:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only the assigned rider can mark PICKED_UP or DELIVERED",
+                )
+
         if not is_valid_transition(order["status"], new_status):
             raise HTTPException(
                 status_code=400,
                 detail=f"Invalid transition from {order['status']} to {new_status}",
             )
 
-        # Only accept order after payment succeeds (M6)
         if new_status == "ACCEPTED" and order["payment_status"] != "SUCCEEDED":
             raise HTTPException(
                 status_code=400,
@@ -369,7 +456,6 @@ def accept_offer(
                 status_code=409, detail="Rider has reached maximum capacity"
             )
 
-        # Atomic assignment inside db_lock transaction
         cur = conn.execute(
             """
             UPDATE orders
@@ -408,9 +494,24 @@ def accept_offer(
 
 # ----------------- Live Tracking SSE (M5) -----------------
 @app.get("/api/orders/{order_id}/track")
-async def track_order_sse(order_id: str):
+async def track_order_sse(
+    order_id: str,
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    with get_db() as conn:
+        initial_order = conn.execute(
+            "SELECT * FROM orders WHERE id = ?", (order_id,)
+        ).fetchone()
+        if not initial_order:
+            raise HTTPException(status_code=404, detail="Order not found")
+        assert_order_access(initial_order, user)
+
     async def event_stream():
-        for _ in range(60):  # streams updates for up to 2 mins per connection
+        while True:
+            if await request.is_disconnected():
+                return
+
             with get_db() as conn:
                 order = conn.execute(
                     "SELECT * FROM orders WHERE id = ?", (order_id,)
@@ -435,12 +536,29 @@ async def track_order_sse(order_id: str):
                         (order["rider_id"],),
                     ).fetchone()
                     if rider and rider["lat"] is not None and rider["lng"] is not None:
-                        dist = haversine_km(
-                            rider["lat"],
-                            rider["lng"],
-                            order["drop_lat"],
-                            order["drop_lng"],
-                        )
+                        if order["status"] == "PICKED_UP":
+                            dist = haversine_km(
+                                rider["lat"],
+                                rider["lng"],
+                                order["drop_lat"],
+                                order["drop_lng"],
+                            )
+                        else:
+                            # Before pickup: distance to restaurant + restaurant to drop
+                            dist_to_rest = haversine_km(
+                                rider["lat"],
+                                rider["lng"],
+                                order["pickup_lat"],
+                                order["pickup_lng"],
+                            )
+                            dist_rest_to_drop = haversine_km(
+                                order["pickup_lat"],
+                                order["pickup_lng"],
+                                order["drop_lat"],
+                                order["drop_lng"],
+                            )
+                            dist = dist_to_rest + dist_rest_to_drop
+
                         payload["lat"] = rider["lat"]
                         payload["lng"] = rider["lng"]
                         payload["eta_minutes"] = estimate_eta_minutes(dist)
@@ -497,10 +615,15 @@ async def payment_webhook(
     if not hmac.compare_digest(expected_sig, sig_v1):
         raise HTTPException(status_code=401, detail="Invalid webhook signature")
 
-    data = json.loads(raw_body.decode("utf-8"))
+    try:
+        data = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+
     event_id = data.get("id")
     event_type = data.get("type")
     order_id = data.get("data", {}).get("order_id")
+    amount = data.get("data", {}).get("amount")
 
     if not event_id or not order_id:
         raise HTTPException(status_code=400, detail="Missing event id or order_id")
@@ -511,6 +634,19 @@ async def payment_webhook(
         ).fetchone()
         if seen:
             return {"status": "duplicate_ignored", "event_id": event_id}
+
+        order = conn.execute(
+            "SELECT id, total FROM orders WHERE id = ?", (order_id,)
+        ).fetchone()
+        if not order:
+            raise HTTPException(status_code=404, detail="Order not found")
+
+        if event_type == "payment.succeeded" and amount is not None:
+            if abs(float(amount) - float(order["total"])) > 0.01:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Webhook payment amount does not match order total",
+                )
 
         conn.execute(
             "INSERT INTO processed_webhooks (event_id, processed_at) VALUES (?, ?)",
@@ -555,12 +691,13 @@ def support_ask(payload: SupportAskRequest, user: dict = Depends(get_current_use
     if not snapshot:
         raise HTTPException(status_code=404, detail="Order not found")
 
+    assert_order_access(snapshot, user)
+
     now = time.time()
     order_status = snapshot["status"]
     rider_info = snapshot.get("rider")
     age_mins = int((now - snapshot["created_at"]) // 60)
 
-    # Classify delay reason strictly from real order data
     delay_reason = "ON_TIME"
     if order_status == "PLACED" and snapshot["payment_status"] != "SUCCEEDED":
         delay_reason = "AWAITING_PAYMENT"
