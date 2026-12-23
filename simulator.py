@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import time
 import httpx
 
@@ -14,7 +15,9 @@ NUM_RIDERS = 100
 NUM_RESTAURANTS = 20
 NUM_CUSTOMERS = 100
 NUM_ORDERS = 300
-RIDER_CAPACITY = 2  # Grader yahi bhejega (100 riders * 2 = 200 active slots)
+RIDER_CAPACITY = 2  # 100 riders * 2 = 200 concurrent active slots
+BASE_LAT = 28.6139
+BASE_LNG = 77.2090
 
 
 def sign_webhook(body: bytes) -> str:
@@ -25,6 +28,20 @@ def sign_webhook(body: bytes) -> str:
         hashlib.sha256,
     ).hexdigest()
     return f"t={ts},v1={sig}"
+
+
+async def send_location_ping(client: httpx.AsyncClient, rider: dict):
+    """Har 5 second par rider ki location update bhejta hai taaki rider offline na ho."""
+    headers = {"Authorization": f"Bearer {rider['token']}"}
+    payload = {
+        "lat": BASE_LAT + random.uniform(-0.005, 0.005),
+        "lng": BASE_LNG + random.uniform(-0.005, 0.005),
+    }
+    await client.post(
+        f"/api/riders/{rider['id']}/location",
+        headers=headers,
+        json=payload,
+    )
 
 
 async def place_pay_ready(client: httpx.AsyncClient, i: int, cust: dict, rest: dict) -> str | None:
@@ -83,22 +100,27 @@ async def place_pay_ready(client: httpx.AsyncClient, i: int, cust: dict, rest: d
     return oid
 
 
-async def rider_poll_accept_and_deliver(client: httpx.AsyncClient, rider: dict) -> tuple[int, int]:
+async def rider_accept_only(
+    client: httpx.AsyncClient, rider: dict, duration_sec: float = 20.0
+) -> list[dict]:
     """
-    60 second tak har 1 second par offers poll karega.
-    Offer accept hone par PICKED_UP -> DELIVERED bhejega taaki capacity free ho
-    aur bache hue orders (sweeper/dispatcher ke through) assign ho sakein.
+    Phase 1: Har 5s par location ping bhejta hai aur pending offers SIRF ACCEPT karta hai.
+    Deliver abhi nahi karta taaki concurrent capacity (max 2) asli mein test ho sake.
     """
     headers = {"Authorization": f"Bearer {rider['token']}"}
-    accepted = 0
-    delivered = 0
-    deadline = time.monotonic() + 60.0
+    accepted_items = []
+    deadline = time.monotonic() + duration_sec
+    last_ping = 0.0
 
     while time.monotonic() < deadline:
+        now = time.monotonic()
+        if now - last_ping >= 5.0:
+            await send_location_ping(client, rider)
+            last_ping = now
+
         offers_resp = await client.get(f"/api/riders/{rider['id']}/offers", headers=headers)
         if offers_resp.status_code == 200:
-            offers = offers_resp.json().get("offers", [])
-            for off in offers:
+            for off in offers_resp.json().get("offers", []):
                 oid = off["order_id"]
                 offer_id = off["offer_id"]
                 acc = await client.post(
@@ -106,28 +128,33 @@ async def rider_poll_accept_and_deliver(client: httpx.AsyncClient, rider: dict) 
                     headers=headers,
                 )
                 if acc.status_code == 200:
-                    accepted += 1
-                    # Slot free karne ke liye PICKED_UP -> DELIVERED
-                    p = await client.post(
-                        f"/api/orders/{oid}/status",
-                        headers=headers,
-                        json={"status": "PICKED_UP"},
-                    )
-                    if p.status_code != 200:
-                        print("FAIL", oid, "PICKED_UP", p.status_code, p.text[:200])
-                        continue
-                    d = await client.post(
-                        f"/api/orders/{oid}/status",
-                        headers=headers,
-                        json={"status": "DELIVERED"},
-                    )
-                    if d.status_code != 200:
-                        print("FAIL", oid, "DELIVERED", d.status_code, d.text[:200])
-                        continue
-                    delivered += 1
+                    accepted_items.append({"order_id": oid, "rider": rider})
         await asyncio.sleep(1.0)
 
-    return accepted, delivered
+    return accepted_items
+
+
+async def deliver_order(client: httpx.AsyncClient, item: dict) -> bool:
+    """Phase 2: Accepted order ko PICKED_UP -> DELIVERED karta hai."""
+    oid = item["order_id"]
+    headers = {"Authorization": f"Bearer {item['rider']['token']}"}
+    p = await client.post(
+        f"/api/orders/{oid}/status",
+        headers=headers,
+        json={"status": "PICKED_UP"},
+    )
+    if p.status_code != 200:
+        print("FAIL", oid, "PICKED_UP", p.status_code, p.text[:200])
+        return False
+    d = await client.post(
+        f"/api/orders/{oid}/status",
+        headers=headers,
+        json={"status": "DELIVERED"},
+    )
+    if d.status_code != 200:
+        print("FAIL", oid, "DELIVERED", d.status_code, d.text[:200])
+        return False
+    return True
 
 
 async def main():
@@ -140,6 +167,7 @@ async def main():
                 "riders": NUM_RIDERS,
                 "restaurants": NUM_RESTAURANTS,
                 "customers": NUM_CUSTOMERS,
+                "near": {"lat": BASE_LAT, "lng": BASE_LNG},
                 "rider_capacity": RIDER_CAPACITY,
             },
         )
@@ -148,6 +176,7 @@ async def main():
         riders = actors["riders"]
         restaurants = actors["restaurants"]
         customers = actors["customers"]
+        admin = {"Authorization": f"Bearer {actors['admin']['token']}"}
 
         # Place, pay, ACCEPTED, READY for all orders
         order_ids = await asyncio.gather(
@@ -161,29 +190,54 @@ async def main():
                 for i in range(NUM_ORDERS)
             ]
         )
+        valid_order_ids = [oid for oid in order_ids if oid]
+        created_count = len(valid_order_ids)
+        print(f"Created & READY orders: {created_count}/{NUM_ORDERS}")
 
-        # Riders poll, accept, pickup & deliver for 60s
-        results = await asyncio.gather(
-            *[rider_poll_accept_and_deliver(client, r) for r in riders]
+        total_accepted = 0
+        total_delivered = 0
+        round_num = 1
+
+        # 300 orders aur 200 total slots hain, isliye batches mein:
+        # Accept-only -> Capacity check -> Deliver
+        while total_delivered < created_count and round_num <= 4:
+            print(f"\n--- Round {round_num}: Accept-Only Phase (with 5s pings) ---")
+            batch_results = await asyncio.gather(
+                *[rider_accept_only(client, r, duration_sec=20.0) for r in riders]
+            )
+            accepted_batch = [item for sublist in batch_results for item in sublist]
+            total_accepted += len(accepted_batch)
+
+            # Admin se har rider ke non-delivered (active) orders gino
+            active_per_rider: dict[str, int] = {}
+            for oid in valid_order_ids:
+                o = (await client.get(f"/api/orders/{oid}", headers=admin)).json()
+                if o.get("rider_id") and o.get("status") not in ("DELIVERED", "CANCELLED"):
+                    rid = o["rider_id"]
+                    active_per_rider[rid] = active_per_rider.get(rid, 0) + 1
+
+            max_active = max(active_per_rider.values(), default=0)
+            print(f"Round {round_num} -> accepted: {len(accepted_batch)}, max active on one rider: {max_active}")
+            assert max_active <= RIDER_CAPACITY, (
+                f"Capacity violated! Rider has {max_active} active orders (max {RIDER_CAPACITY})"
+            )
+
+            if not accepted_batch:
+                print("No more offers accepted; stopping loop.")
+                break
+
+            print(f"--- Round {round_num}: Delivering {len(accepted_batch)} orders ---")
+            del_results = await asyncio.gather(
+                *[deliver_order(client, item) for item in accepted_batch]
+            )
+            total_delivered += sum(1 for ok in del_results if ok)
+            round_num += 1
+
+        print(f"\nFINAL -> Created: {created_count} | Accepted: {total_accepted} | Delivered: {total_delivered}")
+        assert total_delivered == created_count, (
+            f"Mismatch! delivered={total_delivered}, created={created_count}"
         )
-        accepted = sum(a for a, _ in results)
-        delivered = sum(d for _, d in results)
-
-        # Final admin verification
-        admin = {"Authorization": f"Bearer {actors['admin']['token']}"}
-        per_rider, assigned = {}, 0
-        for oid in filter(None, order_ids):
-            o = (await client.get(f"/api/orders/{oid}", headers=admin)).json()
-            if o["rider_id"]:
-                assigned += 1
-                per_rider[o["rider_id"]] = per_rider.get(o["rider_id"], 0) + 1
-
-        print("assigned:", assigned, "accepted 200s:", accepted, "delivered 200s:", delivered)
-        print("max on one rider:", max(per_rider.values(), default=0))
-        assert assigned == accepted
-        # Deliver hone ke baad ek rider 60s mein capacity se zyada total orders handle kar sakta hai;
-        # agar sirf concurrent active capacity check karni hai toh assert apne delivery flow ke hisaab se adjust rakhna.
-        assert max(per_rider.values(), default=0) <= 4
+        print("SUCCESS: Zero capacity violations & all orders delivered!")
 
 
 if __name__ == "__main__":

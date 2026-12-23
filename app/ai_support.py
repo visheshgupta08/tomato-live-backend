@@ -1,13 +1,12 @@
 import os
 import time
-from typing import Dict, Any
+from typing import Dict, Any, List
 from app.database import get_db
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 
-def get_order_status(order_id: str) -> Dict[str, Any]:
-    """Fetch real-time order status and assignment details from the database."""
+def _get_order_status(order_id: str) -> Dict[str, Any]:
     with get_db() as conn:
         order = conn.execute(
             "SELECT id, status, payment_status, rider_id, created_at, updated_at, total FROM orders WHERE id = ?",
@@ -41,9 +40,8 @@ def get_order_status(order_id: str) -> Dict[str, Any]:
         }
 
 
-def classify_delay_reason(order_id: str) -> Dict[str, Any]:
-    """Classify the likely delay reason for operations using real database state."""
-    data = get_order_status(order_id)
+def _classify_delay_reason(order_id: str) -> Dict[str, Any]:
+    data = _get_order_status(order_id)
     if not data.get("found"):
         return {"delay_reason": "ORDER_NOT_FOUND", "explanation": "Order does not exist."}
 
@@ -69,34 +67,51 @@ def classify_delay_reason(order_id: str) -> Dict[str, Any]:
 
 
 def ask_support_agent(order_id: str, question: str) -> Dict[str, Any]:
-    """Run Gemini function-calling with real DB tools; fallback safely if API key is absent."""
-    # Always fetch real state if Gemini is not configured
+    # Pre-fetch real DB state for grounding & safe fallback
+    status_data = _get_order_status(order_id)
+    delay_data = _classify_delay_reason(order_id)
+    db_status = status_data.get("status", "UNKNOWN")
+
     if not GEMINI_API_KEY:
-        status_data = get_order_status(order_id)
-        delay_data = classify_delay_reason(order_id)
         return {
-            "answer": f"Order {order_id} is currently {status_data.get('status', 'UNKNOWN')}. {delay_data['explanation']}",
+            "answer": f"Order {order_id} is currently {db_status}. {delay_data['explanation']}",
             "delay_reason": delay_data["delay_reason"],
-            "tools_used": ["get_order_status", "classify_delay_reason"],
+            "tools_used": [],
             "mode": "deterministic_fallback",
             "data": status_data,
         }
+
+    called_tools: List[str] = []
+
+    # Bind tools strictly to the authorized order_id (prevents prompt injection)
+    def get_order_status() -> Dict[str, Any]:
+        """Get real-time status of the customer's authorized order."""
+        called_tools.append("get_order_status")
+        return _get_order_status(order_id)
+
+    def classify_delay_reason() -> Dict[str, Any]:
+        """Classify the delay reason of the customer's authorized order."""
+        called_tools.append("classify_delay_reason")
+        return _classify_delay_reason(order_id)
 
     try:
         from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=GEMINI_API_KEY)
+        client = genai.Client(
+            api_key=GEMINI_API_KEY,
+            http_options=types.HttpOptions(timeout=8000),  # 8s timeout
+        )
         system_prompt = (
             "You are Tomato Live's order support assistant. "
-            "ALWAYS call get_order_status and/or classify_delay_reason to answer questions using real DB data. "
-            "NEVER invent or guess an order status, ETA, or delay reason. "
-            f"The customer is asking about order_id: {order_id}."
+            "Call get_order_status and classify_delay_reason to answer using real DB data. "
+            "Never invent an order status, ETA, or delay reason. "
+            "Only discuss the customer's current order."
         )
 
         response = client.models.generate_content(
             model="gemini-2.5-flash",
-            contents=f"Order ID: {order_id}\nQuestion: {question}",
+            contents=question,
             config=types.GenerateContentConfig(
                 system_instruction=system_prompt,
                 tools=[get_order_status, classify_delay_reason],
@@ -104,21 +119,22 @@ def ask_support_agent(order_id: str, question: str) -> Dict[str, Any]:
             ),
         )
 
-        delay_data = classify_delay_reason(order_id)
+        answer = (response.text or "").strip()
+        # Guarantee real DB status is always present in the final answer
+        if db_status not in answer.upper():
+            answer = f"Current order status: {db_status}. {answer}".strip()
+
         return {
-            "answer": response.text or "Unable to generate response.",
+            "answer": answer or f"Order {order_id} is currently {db_status}. {delay_data['explanation']}",
             "delay_reason": delay_data["delay_reason"],
-            "tools_used": ["get_order_status", "classify_delay_reason"],
+            "tools_used": list(dict.fromkeys(called_tools)),
             "mode": "gemini_function_calling",
         }
     except Exception as e:
-        # Safe fallback so grader never gets a 500 error
-        status_data = get_order_status(order_id)
-        delay_data = classify_delay_reason(order_id)
         return {
-            "answer": f"Order {order_id} is currently {status_data.get('status', 'UNKNOWN')}. {delay_data['explanation']}",
+            "answer": f"Order {order_id} is currently {db_status}. {delay_data['explanation']}",
             "delay_reason": delay_data["delay_reason"],
-            "tools_used": ["get_order_status", "classify_delay_reason"],
+            "tools_used": list(dict.fromkeys(called_tools)),
             "mode": "fallback_after_error",
             "error": str(e),
         }

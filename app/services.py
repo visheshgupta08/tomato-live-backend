@@ -145,24 +145,20 @@ def create_offer_for_order(order_id: str) -> Optional[dict]:
 
         offer_id = f"off_{uuid.uuid4().hex[:12]}"
         expires_at = now + OFFER_TIMEOUT_SECONDS
-        try:
-            conn.execute(
-                """
-                INSERT INTO offers (id, order_id, rider_id, status, created_at, expires_at)
-                VALUES (?, ?, ?, 'PENDING', ?, ?)
-                """,
-                (offer_id, order_id, rider["id"], now, expires_at),
-            )
-        except Exception as e:
-            err_msg = str(e).lower()
-            if "unique" in err_msg or "duplicate key" in err_msg:
-                # Kisi aur worker ne just abhi pending offer bana diya
-                existing = conn.execute(
-                    "SELECT * FROM offers WHERE order_id = ? AND status = 'PENDING'",
-                    (order_id,),
-                ).fetchone()
-                return dict(existing) if existing else None
-            raise
+        cur = conn.execute(
+            """
+            INSERT INTO offers (id, order_id, rider_id, status, created_at, expires_at)
+            VALUES (?, ?, ?, 'PENDING', ?, ?)
+            ON CONFLICT DO NOTHING
+            """,
+            (offer_id, order_id, rider["id"], now, expires_at),
+        )
+        if cur.rowcount == 0:
+            existing = conn.execute(
+                "SELECT * FROM offers WHERE order_id = ? AND status = 'PENDING'",
+                (order_id,),
+            ).fetchone()
+            return dict(existing) if existing else None
 
         return {
             "id": offer_id,
@@ -171,8 +167,6 @@ def create_offer_for_order(order_id: str) -> Optional[dict]:
             "status": "PENDING",
             "expires_at": expires_at,
         }
-
-
 
 def expire_stale_offers_and_redispatch() -> list[str]:
     """Expire timed-out offers AND find all unassigned READY orders with no live offer."""

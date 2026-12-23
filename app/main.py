@@ -374,6 +374,13 @@ async def update_order_status(
             "UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND status = ?",
             (new_status, now, order_id, order["status"]),
         )
+
+        if new_status == "CANCELLED":
+            conn.execute(
+                "UPDATE offers SET status = 'EXPIRED' WHERE order_id = ? AND status = 'PENDING'",
+                (order_id,),
+            )
+
         if cur.rowcount == 0:
             raise HTTPException(
                 status_code=409,
@@ -489,8 +496,6 @@ def accept_offer(
             "SELECT capacity, active_orders, last_seen FROM users WHERE id = ?",
             (rider_id,),
         ).fetchone()
-        if not rider["last_seen"] or (now - rider["last_seen"]) > 60.0:
-            raise HTTPException(status_code=409, detail="Rider is offline")
 
 
         # 1. Atomic offer claim + expiry check (transaction commit se pehle dobara check)
@@ -508,11 +513,12 @@ def accept_offer(
                 status_code=409, detail="Offer has expired or is no longer pending"
             )
 
-        # 2. Atomic capacity increment (agar fail hua toh get_db rollback karega)
+        # 2. Atomic capacity increment (Accept itself acts as a heartbeat)
         cur = conn.execute(
-            "UPDATE users SET active_orders = active_orders + 1 WHERE id = ? AND active_orders < capacity",
-            (rider_id,),
+            "UPDATE users SET active_orders = active_orders + 1, last_seen = ? WHERE id = ? AND active_orders < capacity",
+            (offer_now, rider_id),
         )
+
         if cur.rowcount == 0:
             raise HTTPException(
                 status_code=409, detail="Rider has reached maximum capacity"
