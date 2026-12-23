@@ -1,37 +1,53 @@
 # Tomato Live Backend
 
-High-concurrency order dispatch, real-time rider tracking (SSE), signed payment webhooks, and grounded ops support backend built with **FastAPI**, **PostgreSQL** (production via `psycopg2` `ThreadedConnectionPool`), and **SQLite** (local dev).
+High-concurrency order dispatch, real-time rider tracking (SSE), signed payment webhooks, and grounded AI support backend built with **FastAPI**, **PostgreSQL** (`psycopg2` `ThreadedConnectionPool`), and **SQLite** (local dev).
 
-## Key Features
-- **Dual Database Mode:** Uses PostgreSQL automatically when `DATABASE_URL` is set, otherwise falls back to local SQLite (`WAL` mode).
-- **Concurrency & Race Safety:**
-  - `ThreadedConnectionPool` wrapped with `BoundedSemaphore(20)` and dead-connection cleanup on `OperationalError`.
-  - Atomic rider capacity check (`UPDATE users SET active_orders = active_orders + 1 WHERE id = ? AND active_orders < capacity`).
-  - Atomic order assignment (`WHERE id = ? AND rider_id IS NULL AND status = 'READY'`).
-  - Concurrent-safe idempotency and webhook replay protection via `INSERT ... ON CONFLICT DO NOTHING`.
-- **Non-blocking Async:** Background dispatch worker (with `queued_ids` deduplication), offer timeout sweeper, and SSE live-tracking reads run via `asyncio.to_thread`.
-- **Security:** Role-based JWT auth, `X-Admin-Bootstrap-Key` guard for minting admin tokens in eval hooks, `?token=` query auth for browser `EventSource` SSE, HMAC-SHA256 webhook signature & timestamp validation, and rupee/paise amount verification.
-- **Grounded Ops Support (`POST /api/support/ask`):** Hybrid AI support powered by Google Gemini (`gemini-2.5-flash`) with real function-calling tools (`get_order_status`, `classify_delay_reason`) grounded directly in the database. If `GEMINI_API_KEY` is not set or the LLM call fails, it safely falls back to deterministic rule-based tool routing (`get_order_snapshot`, `check_payment_status`, `check_rider_location`) that returns live DB status, hides ETA for terminal states (`DELIVERED`/`CANCELLED`), and reports ops delay reasons without inventing status.
+## Live URL & Docs
+- **Live Base URL:** `<ADD_RENDER_URL_AFTER_DEPLOY>`
+- **Interactive OpenAPI Docs:** `<ADD_RENDER_URL_AFTER_DEPLOY>/docs`
+
+## Feature Status
+- **Auth & Roles (M1):** Role-based JWT (`customer`, `restaurant`, `rider`, `admin`), input validation, and consistent error responses.
+- **State Machine & Idempotency (M2):** Legal order transitions (`PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`, plus cancellation), atomic `409 Conflict` guards, and `Idempotency-Key` support.
+- **Rider Locations (M3):** High-frequency GPS pings with 60-second offline detection (`accept_offer` acts as a heartbeat).
+- **Async Dispatch & Race Safety (M4):** Single-process background dispatch worker with queue deduplication, offer timeout sweeper, `INSERT ... ON CONFLICT DO NOTHING` (PostgreSQL-safe), atomic rider capacity checks (`active_orders < capacity`), and automatic pending-offer expiry on order cancellation.
+- **Live Tracking & ETA (M5):** SSE streaming endpoint `GET /api/orders/:id/track?token=...` with live ETA updates.
+- **Signed Payment Webhooks (M6):** HMAC-SHA256 signature validation, timestamp check, replay protection (`processed_webhooks`), event-type filtering (`payment.succeeded`), and exact amount verification.
+- **AI Order Support (M7):** `POST /api/support/ask` powered by Google Gemini (`gemini-2.5-flash`) with tools bound strictly to the authorized `order_id` (prevents prompt injection), real `tools_used` tracking, 8s timeout, and automatic deterministic fallback if `GEMINI_API_KEY` is unset or fails.
+
+## Test Logins & Automated Eval Hooks
+Test tokens are minted dynamically via `POST /api/eval/actors` (requires `ENABLE_EVAL_HOOKS=true` and `X-Admin-Bootstrap-Key` header for admin tokens).
 
 ## Environment Variables
-Copy `.env.example` to `.env` or configure on Render:
 - `DATABASE_URL` — PostgreSQL connection string (leave blank for local SQLite)
+- `SQLITE_PATH` — optional local SQLite file path (defaults to `tomato_live.db`)
 - `JWT_SECRET` — fixed random secret string
-- `ADMIN_BOOTSTRAP_KEY` — secret header (`X-Admin-Bootstrap-Key`) required to mint an admin token via `/api/eval/actors`
-- `PAYMENT_WEBHOOK_SECRET` — HMAC secret for `/api/payments/webhook`
+- `ADMIN_BOOTSTRAP_KEY` — secret header (`X-Admin-Bootstrap-Key`) required for `/api/eval/actors`
+- `PAYMENT_WEBHOOK_SECRET` — HMAC secret (`whsec_aiopen_r2_test` for eval)
 - `ENABLE_EVAL_HOOKS` — `true` to enable `/api/eval/actors`
-- `GEMINI_API_KEY` — Google Gemini API key for real LLM function-calling in `/api/support/ask` (optional; falls back to deterministic mode if unset)
+- `GEMINI_API_KEY` — Google Gemini API key for `/api/support/ask` (optional; falls back to deterministic mode if unset)
+- `PYTHON_VERSION` — set to `3.12.7` on Render
 
 ## Local Setup & Tests
 ```bash
 pip install -r requirements.txt
 pytest -q
 uvicorn app.main:app --reload --port 8000
-Interactive API docs: http://127.0.0.1:8000/docs
+```
+Interactive API docs: `http://127.0.0.1:8000/docs`
+
+## Production Start Command (Render)
+Use a **single worker** because the background dispatch queue is in-memory:
+```bash
+uvicorn app.main:app --host 0.0.0.0 --port $PORT
 ```
 
 ## Load Simulator
-With the server running on port 8000:
+With the server running on port 8000 (or `BASE_URL` pointing to Render):
 ```bash
 python simulator.py
 ```
+
+## AI Usage Log
+- **Gemini:** Used for initial backend architecture design, P0/P1 concurrency fixes, `app/ai_support.py` Gemini function-calling integration, `simulator.py` 2-phase test script, and documentation updates.
+- **Claude:** Used for cross-file code reviews, uncovering PostgreSQL transaction abort risks, prompt-injection tool binding, `accept_offer` heartbeat handling, cancel offer expiry, and test isolation (`conftest.py`).

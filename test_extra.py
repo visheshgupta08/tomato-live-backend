@@ -98,11 +98,7 @@ def test_illegal_transition_and_ai_tools(monkeypatch):
 def test_accept_offer_capacity_race():
     with TestClient(app) as client:
         from app.database import get_db
-        with get_db() as conn:
-            conn.execute("DELETE FROM offers")
-            conn.execute("DELETE FROM orders")
-            conn.execute("DELETE FROM users WHERE role = 'rider'")
-            conn.commit()
+
         actors = client.post(
             "/api/eval/actors",
             json={"riders": 1, "restaurants": 1, "customers": 1, "rider_capacity": 1},
@@ -114,49 +110,68 @@ def test_accept_offer_capacity_race():
         def create_ready_order(idx):
             o = client.post(
                 "/api/orders",
-                headers={"Authorization": f"Bearer {cust['token']}", "Idempotency-Key": f"race-{idx}-{time.time()}"},
+                headers={
+                    "Authorization": f"Bearer {cust['token']}",
+                    "Idempotency-Key": f"race-{idx}-{time.time()}",
+                },
                 json={"restaurant_id": rest["id"], "total": 100.0},
             ).json()
             oid = o["id"]
             body = json.dumps({
-                "id": f"evt_race_{idx}_{int(time.time()*1000)}",
+                "id": f"evt_race_{idx}_{int(time.time() * 1000)}",
                 "type": "payment.succeeded",
                 "data": {"order_id": oid, "amount": 100.0},
             }).encode("utf-8")
-            client.post("/api/payments/webhook", content=body, headers={"Content-Type": "application/json", "X-Signature": _sign(body)})
+            client.post(
+                "/api/payments/webhook",
+                content=body,
+                headers={"Content-Type": "application/json", "X-Signature": _sign(body)},
+            )
             rh = {"Authorization": f"Bearer {rest['token']}"}
             client.post(f"/api/orders/{oid}/status", headers=rh, json={"status": "ACCEPTED"})
             client.post(f"/api/orders/{oid}/status", headers=rh, json={"status": "READY"})
             return oid
 
-        create_ready_order(1)
-        create_ready_order(2)
-        time.sleep(2.5)
+        oid1 = create_ready_order(1)
+        oid2 = create_ready_order(2)
+
+        # Background worker ke offer banne ka wait nahi, seedha 2 PENDING offers DB mein insert karo
+        now = time.time()
+        off1 = f"off_race_1_{int(now * 1000)}"
+        off2 = f"off_race_2_{int(now * 1000)}"
+
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE offers SET status = 'EXPIRED' WHERE order_id IN (?, ?) AND status = 'PENDING'",
+                (oid1, oid2),
+            )
+            conn.execute(
+                """
+                INSERT INTO offers (id, order_id, rider_id, status, created_at, expires_at)
+                VALUES (?, ?, ?, 'PENDING', ?, ?)
+                """,
+                (off1, oid1, rider["id"], now, now + 30.0),
+            )
+            conn.execute(
+                """
+                INSERT INTO offers (id, order_id, rider_id, status, created_at, expires_at)
+                VALUES (?, ?, ?, 'PENDING', ?, ?)
+                """,
+                (off2, oid2, rider["id"], now, now + 30.0),
+            )
 
 
-        offers = []
-        for _ in range(10):
-            offers = client.get(
-                f"/api/riders/{rider['id']}/offers",
+        # Dono offers ek saath accept karo (capacity = 1) -> ek 200, ek 409 aana hi chahiye
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            f1 = ex.submit(
+                client.post,
+                f"/api/riders/{rider['id']}/offers/{off1}/accept",
                 headers={"Authorization": f"Bearer {rider['token']}"},
-            ).json().get("offers", [])
-            if offers:
-                break
-            time.sleep(0.5)
-
-        assert len(offers) in (1, 2)
-
-        if len(offers) == 2:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-                f1 = ex.submit(
-                    client.post,
-                    f"/api/riders/{rider['id']}/offers/{offers[0]['offer_id']}/accept",
-                    headers={"Authorization": f"Bearer {rider['token']}"},
-                )
-                f2 = ex.submit(
-                    client.post,
-                    f"/api/riders/{rider['id']}/offers/{offers[1]['offer_id']}/accept",
-                    headers={"Authorization": f"Bearer {rider['token']}"},
-                )
-                codes = sorted([f1.result().status_code, f2.result().status_code])
-                assert codes == [200, 409]
+            )
+            f2 = ex.submit(
+                client.post,
+                f"/api/riders/{rider['id']}/offers/{off2}/accept",
+                headers={"Authorization": f"Bearer {rider['token']}"},
+            )
+            codes = sorted([f1.result().status_code, f2.result().status_code])
+            assert codes == [200, 409], f"Expected [200, 409], got {codes}"

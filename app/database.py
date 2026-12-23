@@ -3,13 +3,14 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 
-DB_PATH = "tomato_live.db"
+DB_PATH = os.getenv("SQLITE_PATH", "tomato_live.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
 USE_POSTGRES = DATABASE_URL.startswith("postgresql://")
+print("DB:", "postgres" if USE_POSTGRES else "sqlite")
 
 MAX_PG_CONNS = 20
 pg_pool = None
