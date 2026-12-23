@@ -115,9 +115,17 @@ class EvalActorsRequest(BaseModel):
     rider_capacity: int = Field(default=DEFAULT_RIDER_CAPACITY, ge=1, le=10)
 
 
+class OrderItem(BaseModel):
+    price: float = 0.0
+    quantity: int = 1
+    name: Optional[str] = None
+    id: Optional[str] = None
+
 class CreateOrderRequest(BaseModel):
-    restaurant_id: str
-    total: float = Field(..., gt=0)
+    restaurant_id: Optional[str] = None
+    restaurantId: Optional[str] = None
+    total: Optional[float] = None
+    items: Optional[list[OrderItem]] = None
     pickup_lat: Optional[float] = None
     pickup_lng: Optional[float] = None
     drop_lat: Optional[float] = None
@@ -225,6 +233,21 @@ def create_order(
             status_code=400, detail="Idempotency-Key header is required"
         )
 
+    rest_id = payload.restaurant_id or payload.restaurantId
+    if not rest_id:
+        raise HTTPException(status_code=400, detail="restaurant_id is required")
+
+    if payload.total is not None:
+        order_total = float(payload.total)
+    elif payload.items:
+        order_total = round(
+            sum(item.price * item.quantity for item in payload.items), 2
+        )
+    else:
+        raise HTTPException(
+            status_code=400, detail="Either total or items is required"
+        )
+
     now = time.time()
     with get_db() as conn:
         # Per-customer idempotency check
@@ -237,7 +260,7 @@ def create_order(
 
         restaurant = conn.execute(
             "SELECT id, lat, lng FROM users WHERE id = ? AND role = 'restaurant'",
-            (payload.restaurant_id,),
+            (rest_id,),
         ).fetchone()
         if not restaurant:
             raise HTTPException(status_code=404, detail="Restaurant not found")
@@ -255,12 +278,20 @@ def create_order(
         drop_lat = (
             payload.drop_lat
             if payload.drop_lat is not None
-            else (customer["lat"] if customer and customer["lat"] is not None else pickup_lat + 0.01)
+            else (
+                customer["lat"]
+                if customer and customer["lat"] is not None
+                else pickup_lat + 0.01
+            )
         )
         drop_lng = (
             payload.drop_lng
             if payload.drop_lng is not None
-            else (customer["lng"] if customer and customer["lng"] is not None else pickup_lng + 0.01)
+            else (
+                customer["lng"]
+                if customer and customer["lng"] is not None
+                else pickup_lng + 0.01
+            )
         )
 
         order_id = f"ord_{uuid.uuid4().hex[:12]}"
@@ -278,8 +309,8 @@ def create_order(
                 order_id,
                 idempotency_key,
                 user["id"],
-                payload.restaurant_id,
-                payload.total,
+                rest_id,
+                order_total,
                 pickup_lat,
                 pickup_lng,
                 drop_lat,
@@ -295,7 +326,7 @@ def create_order(
                 (user["id"], idempotency_key),
             ).fetchone()
             return dict(existing)
-        
+
         created = conn.execute(
             "SELECT * FROM orders WHERE id = ?", (order_id,)
         ).fetchone()
@@ -332,7 +363,13 @@ async def update_order_status(
 
         assert_order_access(order, user)
 
-        # Strict role-based state transition rules
+        if not is_valid_transition(order["status"], new_status):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid transition from {order['status']} to {new_status}",
+            )
+
+        # 2. Strict role-based state transition rules
         role = user["role"]
         if role == "customer":
             if new_status != "CANCELLED" or order["status"] not in {"PLACED", "ACCEPTED"}:
@@ -358,12 +395,6 @@ async def update_order_status(
                     detail="Only the assigned rider can mark PICKED_UP or DELIVERED",
                 )
 
-        if not is_valid_transition(order["status"], new_status):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid transition from {order['status']} to {new_status}",
-            )
-
         if new_status == "ACCEPTED" and order["payment_status"] != "SUCCEEDED":
             raise HTTPException(
                 status_code=400,
@@ -386,7 +417,6 @@ async def update_order_status(
                 status_code=409,
                 detail="Order status changed concurrently; please retry",
             )
-
 
         # Release rider capacity on DELIVERED or CANCELLED
         if new_status in {"DELIVERED", "CANCELLED"} and order["rider_id"]:

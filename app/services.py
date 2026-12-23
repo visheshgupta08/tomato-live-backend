@@ -52,6 +52,14 @@ def find_nearest_available_rider(
     now = time.time()
     cutoff = now - RIDER_OFFLINE_SECONDS
 
+    # SQL bounding box pre-filter (approx. 1 deg latitude ~ 111 km)
+    lat_delta = DISPATCH_RADIUS_KM / 111.0
+    cos_lat = max(abs(math.cos(math.radians(pickup_lat))), 0.01)
+    lng_delta = DISPATCH_RADIUS_KM / (111.0 * cos_lat)
+
+    min_lat, max_lat = pickup_lat - lat_delta, pickup_lat + lat_delta
+    min_lng, max_lng = pickup_lng - lng_delta, pickup_lng + lng_delta
+
     rows = conn.execute(
         """
         SELECT
@@ -72,10 +80,10 @@ def find_nearest_available_rider(
         WHERE u.role = 'rider'
           AND u.last_seen IS NOT NULL
           AND u.last_seen >= ?
-          AND u.lat IS NOT NULL
-          AND u.lng IS NOT NULL
+          AND u.lat BETWEEN ? AND ?
+          AND u.lng BETWEEN ? AND ?
         """,
-        (now, cutoff),
+        (now, cutoff, min_lat, max_lat, min_lng, max_lng),
     ).fetchall()
 
     best_rider = None

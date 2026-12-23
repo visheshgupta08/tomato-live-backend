@@ -84,7 +84,7 @@ def test_full_flow_and_concurrency():
             headers={"Authorization": f"Bearer {rest['token']}"},
             json={"status": "DELIVERED"},
         ).status_code
-        == 403
+        == 400
     )  # illegal transition
 
     assert (

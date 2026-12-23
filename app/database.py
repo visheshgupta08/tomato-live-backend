@@ -185,5 +185,6 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_offers_rider_status ON offers(rider_id, status);
             CREATE INDEX IF NOT EXISTS idx_offers_order_status ON offers(order_id, status);
             CREATE INDEX IF NOT EXISTS idx_users_role_last_seen ON users(role, last_seen);
+            CREATE INDEX IF NOT EXISTS idx_users_role_lat_lng ON users (role, lat, lng);
             """
         )
