@@ -82,6 +82,13 @@ def get_db():
         broken = False
         try:
             raw_conn = pg_pool.getconn()
+            try:
+                with raw_conn.cursor() as c:
+                    c.execute("SELECT 1")
+                raw_conn.rollback()
+            except psycopg2.Error:
+                pg_pool.putconn(raw_conn, close=True)
+                raw_conn = pg_pool.getconn()
             conn = CompatConnection(raw_conn, is_postgres=True)
             yield conn
             conn.commit()

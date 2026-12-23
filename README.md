@@ -22,7 +22,7 @@ Test tokens are minted dynamically via `POST /api/eval/actors` (requires `ENABLE
 - `DATABASE_URL` — PostgreSQL connection string (leave blank for local SQLite)
 - `SQLITE_PATH` — optional local SQLite file path (defaults to `tomato_live.db`)
 - `JWT_SECRET` — fixed random secret string
-- `ADMIN_BOOTSTRAP_KEY` — secret header (`X-Admin-Bootstrap-Key`) required for `/api/eval/actors`
+- `ADMIN_BOOTSTRAP_KEY` — secret header (`X-Admin-Bootstrap-Key`) required to receive the admin entry in `/api/eval/actors`
 - `PAYMENT_WEBHOOK_SECRET` — HMAC secret (`whsec_aiopen_r2_test` for eval)
 - `ENABLE_EVAL_HOOKS` — `true` to enable `/api/eval/actors`
 - `GEMINI_API_KEY` — Google Gemini API key for `/api/support/ask` (optional; falls back to deterministic mode if unset)
