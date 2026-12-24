@@ -3,8 +3,8 @@
 High-concurrency order dispatch, real-time rider tracking (SSE), signed payment webhooks, and grounded AI support backend built with **FastAPI**, **PostgreSQL** (`psycopg2` `ThreadedConnectionPool`), and **SQLite** (local dev).
 
 ## Live URL & Docs
-- **Live Base URL:** https://tomato-live-backend-pn8v.onrender.com
-- **Interactive OpenAPI Docs:** https://tomato-live-backend-pn8v.onrender.com/docs
+- **Live Base URL:** https://tomato-live-backend-pn6v.onrender.com
+- **Interactive OpenAPI Docs:** https://tomato-live-backend-pn6v.onrender.com/docs
 
 ## Feature Status
 - **Auth & Roles (M1):** Role-based JWT (`customer`, `restaurant`, `rider`, `admin`), input validation, and consistent error responses.
