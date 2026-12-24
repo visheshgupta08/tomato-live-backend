@@ -3,8 +3,8 @@
 High-concurrency order dispatch, real-time rider tracking (SSE), signed payment webhooks, and grounded AI support backend built with **FastAPI**, **PostgreSQL** (`psycopg2` `ThreadedConnectionPool`), and **SQLite** (local dev).
 
 ## Live URL & Docs
-- **Live Base URL:** `<ADD_RENDER_URL_AFTER_DEPLOY>`
-- **Interactive OpenAPI Docs:** `<ADD_RENDER_URL_AFTER_DEPLOY>/docs`
+- **Live Base URL:** https://tomato-live-backend.onrender.com
+- **Interactive OpenAPI Docs:** https://tomato-live-backend.onrender.com/docs
 
 ## Feature Status
 - **Auth & Roles (M1):** Role-based JWT (`customer`, `restaurant`, `rider`, `admin`), input validation, and consistent error responses.
@@ -23,7 +23,7 @@ Test tokens are minted dynamically via `POST /api/eval/actors` (requires `ENABLE
 - `SQLITE_PATH` — optional local SQLite file path (defaults to `tomato_live.db`)
 - `JWT_SECRET` — fixed random secret string
 - `ADMIN_BOOTSTRAP_KEY` — secret header (`X-Admin-Bootstrap-Key`) required to receive the admin entry in `/api/eval/actors`
-- `PAYMENT_WEBHOOK_SECRET` — HMAC secret (`whsec_aiopen_r2_test` for eval)
+- `PAYMENT_WEBHOOK_SECRET` — HMAC secret for verifying payment webhooks
 - `ENABLE_EVAL_HOOKS` — `true` to enable `/api/eval/actors`
 - `GEMINI_API_KEY` — Google Gemini API key for `/api/support/ask` (optional; falls back to deterministic mode if unset)
 - `PYTHON_VERSION` — set to `3.12.7` on Render
@@ -47,6 +47,11 @@ With the server running on port 8000 (or `BASE_URL` pointing to Render):
 ```bash
 python simulator.py
 ```
+
+### Latest Verified Live Run (Render + Neon PostgreSQL)
+- **Result:** `Created: 300 | Accepted: 300 | Delivered: 300`
+- **Status:** `SUCCESS: Zero capacity violations & all orders delivered!`
+
 
 ## AI Usage Log
 - **Gemini:** Used for initial backend architecture design, P0/P1 concurrency fixes, `app/ai_support.py` Gemini function-calling integration, `simulator.py` 2-phase test script, and documentation updates.
