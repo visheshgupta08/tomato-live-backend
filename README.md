@@ -3,7 +3,7 @@
 High-concurrency order dispatch, real-time rider tracking (SSE), signed payment webhooks, and grounded AI support backend built with **FastAPI**, **PostgreSQL** (`psycopg2` `ThreadedConnectionPool`), and **SQLite** (local dev).
 
 ## Live URL & Docs
-- **Live Base URL:** https://tomato-live-backend-pn6v.onrender.com
+- **Live Base URL:** https://tomato-live-backend-pn6v.onrender.com *(redirects to `/docs`)*
 - **Interactive OpenAPI Docs:** https://tomato-live-backend-pn6v.onrender.com/docs
 
 ## Feature Status
