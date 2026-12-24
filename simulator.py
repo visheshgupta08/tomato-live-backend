@@ -52,7 +52,7 @@ async def place_pay_ready(client: httpx.AsyncClient, i: int, cust: dict, rest: d
             "Authorization": f"Bearer {cust['token']}",
             "Idempotency-Key": f"sim-{i}-{time.time()}",
         },
-        json={"restaurant_id": rest["id"], "total": 250.0},
+        json={"restaurant_id": rest["id"], "total": 250},
     )
     if resp.status_code not in (200, 201):
         print("FAIL", i, "CREATE", resp.status_code, resp.text[:200])
@@ -64,7 +64,7 @@ async def place_pay_ready(client: httpx.AsyncClient, i: int, cust: dict, rest: d
         {
             "id": f"evt_sim_{i}_{int(time.time() * 1000)}",
             "type": "payment.succeeded",
-            "data": {"order_id": oid, "amount": 250.0},
+            "data": {"order_id": oid, "amount": 250},
         }
     ).encode("utf-8")
     wh = await client.post(
@@ -176,7 +176,7 @@ async def main():
         riders = actors["riders"]
         restaurants = actors["restaurants"]
         customers = actors["customers"]
-        admin = {"Authorization": f"Bearer {actors['admin']['token']}"}
+        admin = {"Authorization": f"Bearer {actors['admin']['token']}"} if "admin" in actors else {}
 
         # Place, pay, ACCEPTED, READY for all orders
         order_ids = await asyncio.gather(
