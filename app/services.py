@@ -126,11 +126,21 @@ def create_offer_for_order(order_id: str) -> Optional[dict]:
         ).fetchall()
 
         excluded = set()
+        expired_ids = []
         for r in rows:
             if r["status"] == "PENDING" and r["expires_at"] > now:
                 return dict(r)
+            if r["status"] == "PENDING" and r["expires_at"] <= now:
+                expired_ids.append(r["id"])
             if r["expires_at"] > now or r["created_at"] > recent_cutoff:
                 excluded.add(r["rider_id"])
+
+        if expired_ids:
+            placeholders = ",".join("?" for _ in expired_ids)
+            conn.execute(
+                f"UPDATE offers SET status = 'EXPIRED' WHERE id IN ({placeholders})",
+                tuple(expired_ids),
+            )
 
         rider = find_nearest_available_rider(
             conn, order["pickup_lat"], order["pickup_lng"], excluded

@@ -239,7 +239,7 @@ async def main():
         round_num = 1
 
         # Accept-only -> Capacity check -> Deliver
-        while len(delivered_order_ids) < created_count and round_num <= 10:
+        while len(delivered_order_ids) < created_count and round_num <= 25:
             print(f"\n--- Round {round_num}: Accept-Only Phase (with 5s pings) ---")
             batch_results = await asyncio.gather(
                 *[rider_accept_only(client, r, valid_order_set, duration_sec=20.0) for r in riders]
