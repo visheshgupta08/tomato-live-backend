@@ -13,7 +13,7 @@ High-concurrency order dispatch, real-time rider tracking (SSE), signed payment 
 - **Async Dispatch & Race Safety (M4):** Single-process background dispatch worker with queue deduplication, offer timeout sweeper, `INSERT ... ON CONFLICT DO NOTHING` (PostgreSQL-safe), atomic rider capacity checks (`active_orders < capacity`), and automatic pending-offer expiry on order cancellation.
 - **Live Tracking & ETA (M5):** SSE streaming endpoint `GET /api/orders/:id/track?token=...` with live ETA updates.
 - **Signed Payment Webhooks (M6):** HMAC-SHA256 signature validation, timestamp check, replay protection (`processed_webhooks`), event-type filtering (`payment.succeeded`), and exact amount verification.
-- **AI Order Support (M7):** `POST /api/support/ask` powered by Google Gemini (`gemini-2.5-flash`) with tools bound strictly to the authorized `order_id` (prevents prompt injection), real `tools_used` tracking, 8s timeout, and automatic deterministic fallback if `GEMINI_API_KEY` is unset or fails.
+- **AI Order Support (M7):** `POST /api/support/ask` powered by Google Gemini (`gemini-2.5-flash`) with tools bound strictly to the authorized `order_id` (prevents prompt injection), real `tools_used` tracking, 8s timeout, and automatic deterministic fallback if GEMINI_API_KEY is unset or fails, plus per-user rate limiting (10 req/min, returning 429 Too Many Requests with Retry-After header).
 
 ## Test Logins & Automated Eval Hooks
 Test tokens are minted dynamically via `POST /api/eval/actors` (requires `ENABLE_EVAL_HOOKS=true` and `X-Admin-Bootstrap-Key` header for admin tokens).
