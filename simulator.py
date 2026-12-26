@@ -188,6 +188,7 @@ async def deliver_order(client: httpx.AsyncClient, item: dict) -> str | None:
 
 
 async def main():
+    t0 = time.perf_counter()
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=30.0) as client:
         # Actors setup with rider_capacity = 2
         actors_resp = await client.post(
@@ -302,6 +303,8 @@ async def main():
             f"Mismatch! server_delivered={server_delivered}, created={created_count}"
         )
         print("SUCCESS: Zero capacity violations & all orders delivered!")
+        print(f"Total elapsed: {time.perf_counter() - t0:.1f}s")
+
 
 
 if __name__ == "__main__":

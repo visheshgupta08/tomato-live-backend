@@ -3,7 +3,7 @@ from app.services import create_offer_for_order, expire_stale_offers_and_redispa
 
 dispatch_queue: asyncio.Queue[str] | None = None
 queued_ids: set[str] = set()
-_worker_task: asyncio.Task | None = None
+_worker_tasks: list[asyncio.Task] = []
 _sweeper_task: asyncio.Task | None = None
 
 
@@ -45,21 +45,25 @@ async def offer_timeout_sweeper_loop():
 
 
 def start_background_workers():
-    global dispatch_queue, _worker_task, _sweeper_task
+    global dispatch_queue, _worker_tasks, _sweeper_task
     loop = asyncio.get_running_loop()
     dispatch_queue = asyncio.Queue()
     queued_ids.clear()
-    _worker_task = loop.create_task(dispatch_worker_loop(dispatch_queue))
+    _worker_tasks = [
+        loop.create_task(dispatch_worker_loop(dispatch_queue))
+        for _ in range(1)
+    ]
     _sweeper_task = loop.create_task(offer_timeout_sweeper_loop())
 
 
 def stop_background_workers():
-    global dispatch_queue, _worker_task, _sweeper_task
-    if _worker_task and not _worker_task.done():
-        _worker_task.cancel()
+    global dispatch_queue, _worker_tasks, _sweeper_task
+    for task in _worker_tasks:
+        if task and not task.done():
+            task.cancel()
     if _sweeper_task and not _sweeper_task.done():
         _sweeper_task.cancel()
-    _worker_task = None
+    _worker_tasks = []
     _sweeper_task = None
     dispatch_queue = None
     queued_ids.clear()

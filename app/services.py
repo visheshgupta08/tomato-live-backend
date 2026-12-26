@@ -78,6 +78,7 @@ def find_nearest_available_rider(
             ) AS pending_offers
         FROM users u
         WHERE u.role = 'rider'
+          AND u.active_orders < u.capacity
           AND u.last_seen IS NOT NULL
           AND u.last_seen >= ?
           AND u.lat BETWEEN ? AND ?
@@ -113,37 +114,23 @@ def create_offer_for_order(order_id: str) -> Optional[dict]:
         if not order or order["status"] != "READY" or order["rider_id"] is not None:
             return None
 
-        # Check if there is already a live PENDING offer for this order
-        existing_pending = conn.execute(
-            """
-            SELECT * FROM offers
-            WHERE order_id = ? AND status = 'PENDING' AND expires_at > ?
-            """,
-            (order_id, now),
-        ).fetchone()
-        if existing_pending:
-            return dict(existing_pending)
-
-        # Expire stale pending offers for this order
-        conn.execute(
-            """
-            UPDATE offers
-            SET status = 'EXPIRED'
-            WHERE order_id = ? AND status = 'PENDING' AND expires_at <= ?
-            """,
-            (order_id, now),
-        )
-
-        # Exclude riders who have a pending offer or received an offer in the last 2 minutes
+        # Ek hi query mein pending check + excluded riders dono
         recent_cutoff = now - 120.0
-        past_offers = conn.execute(
+        rows = conn.execute(
             """
-            SELECT rider_id FROM offers
+            SELECT id, order_id, rider_id, status, created_at, expires_at
+            FROM offers
             WHERE order_id = ? AND (status = 'PENDING' OR created_at > ?)
             """,
             (order_id, recent_cutoff),
         ).fetchall()
-        excluded = {row["rider_id"] for row in past_offers}
+
+        excluded = set()
+        for r in rows:
+            if r["status"] == "PENDING" and r["expires_at"] > now:
+                return dict(r)
+            if r["expires_at"] > now or r["created_at"] > recent_cutoff:
+                excluded.add(r["rider_id"])
 
         rider = find_nearest_available_rider(
             conn, order["pickup_lat"], order["pickup_lng"], excluded
