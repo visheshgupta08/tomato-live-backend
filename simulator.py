@@ -189,7 +189,12 @@ async def deliver_order(client: httpx.AsyncClient, item: dict) -> str | None:
 
 async def main():
     t0 = time.perf_counter()
-    async with httpx.AsyncClient(base_url=BASE_URL, timeout=30.0) as client:
+    limits = httpx.Limits(max_connections=300, max_keepalive_connections=100)
+    async with httpx.AsyncClient(
+        base_url=BASE_URL,
+        timeout=httpx.Timeout(60.0, pool=120.0),
+        limits=limits,
+    ) as client:
         # Actors setup with rider_capacity = 2
         actors_resp = await client.post(
             "/api/eval/actors",

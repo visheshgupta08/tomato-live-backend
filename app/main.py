@@ -7,6 +7,8 @@ import uuid
 import logging
 import traceback
 import os
+import threading
+from collections import defaultdict
 from contextlib import asynccontextmanager
 from typing import Optional
 from decimal import Decimal, InvalidOperation
@@ -857,9 +859,30 @@ def _tool_check_payment_status(snapshot: dict) -> dict:
         "total": snapshot["total"],
     }
 
+SUPPORT_RATE_LIMIT_MAX = 10      # max requests
+SUPPORT_RATE_LIMIT_WINDOW = 60   # per 60 seconds
+_support_rate_buckets: dict[str, list[float]] = defaultdict(list)
+_support_rate_lock = threading.Lock()
+
+
+def _enforce_support_rate_limit(user_id: str) -> None:
+    now = time.time()
+    cutoff = now - SUPPORT_RATE_LIMIT_WINDOW
+    with _support_rate_lock:
+        timestamps = [t for t in _support_rate_buckets[user_id] if t > cutoff]
+        if len(timestamps) >= SUPPORT_RATE_LIMIT_MAX:
+            retry_after = max(1, int(SUPPORT_RATE_LIMIT_WINDOW - (now - timestamps[0])))
+            raise HTTPException(
+                status_code=429,
+                detail=f"Rate limit exceeded ({SUPPORT_RATE_LIMIT_MAX} requests/{SUPPORT_RATE_LIMIT_WINDOW}s). Try again in {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        timestamps.append(now)
+        _support_rate_buckets[user_id] = timestamps
 
 @app.post("/api/support/ask")
 def support_ask(payload: SupportAskRequest, user: dict = Depends(get_current_user)):
+    _enforce_support_rate_limit(str(user.get("sub") or user.get("id") or "anonymous"))
     tools_called = ["get_order_snapshot"]
     snapshot = _tool_get_order_snapshot(payload.order_id)
     if not snapshot:
