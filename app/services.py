@@ -199,14 +199,16 @@ def expire_stale_offers_and_redispatch() -> list[str]:
             FROM orders o
             WHERE o.status = 'READY'
               AND o.rider_id IS NULL
+              AND o.updated_at > ?
               AND NOT EXISTS (
                   SELECT 1 FROM offers f
                   WHERE f.order_id = o.id
                     AND f.status = 'PENDING'
                     AND f.expires_at > ?
               )
+            LIMIT 100
             """,
-            (now,),
+            (now - 900, now),
         ).fetchall()
         for row in unassigned_ready:
             orders_to_retry.add(row["id"])

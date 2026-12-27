@@ -41,7 +41,7 @@ async def offer_timeout_sweeper_loop():
                 await enqueue_order_for_dispatch(oid)
         except Exception as e:
             print(f"[offer_sweeper] error: {e}")
-        await asyncio.sleep(2.0)
+        await asyncio.sleep(5.0)
 
 
 def start_background_workers():
